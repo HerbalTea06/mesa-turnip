@@ -24,6 +24,14 @@ struct tu_native_format
    enum a3xx_color_swap swap;
 };
 
+static inline bool
+tu_is_p010_format(VkFormat format)
+{
+   return format == VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16 ||
+          format == VK_FORMAT_R10X6_UNORM_PACK16 ||
+          format == VK_FORMAT_R10X6G10X6_UNORM_2PACK16;
+}
+
 struct tu_native_format tu6_format_vtx(enum pipe_format format);
 struct tu_native_format tu6_format_color(enum pipe_format format, enum a6xx_tile_mode tile_mode,
                                          bool is_mutable);

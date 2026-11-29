@@ -45,6 +45,7 @@ fdl6_format_swiz(enum pipe_format format, bool has_z24uint_s8uint,
    case PIPE_FORMAT_B8G8_R8G8_UNORM:
    case PIPE_FORMAT_G8_B8R8_420_UNORM:
    case PIPE_FORMAT_G8_B8_R8_420_UNORM:
+   case PIPE_FORMAT_X6G10_X6B10X6R10_420_UNORM:
       /* These formats are currently only used for Vulkan, and border colors
        * aren't allowed on these formats in Vulkan because, from the
        * description of VkImageViewCreateInfo:
@@ -200,7 +201,8 @@ fdl6_view_init(struct fdl6_view *view, const struct fdl_layout **layouts,
 
    view->offset = fdl_surface_offset(layout, args->base_miplevel, args->base_array_layer);
 
-   bool multi_plane = util_format_get_num_planes(args->format) > 1;
+   const unsigned plane_count = util_format_get_num_planes(args->format);
+   bool multi_plane = plane_count > 1;
 
    bool ubwc_enabled = fdl_ubwc_enabled(layout, args->base_miplevel);
 
@@ -213,12 +215,12 @@ fdl6_view_init(struct fdl6_view *view, const struct fdl_layout **layouts,
    if (multi_plane) {
       if (ubwc_enabled) {
          /* no separate ubwc base, image must have the expected layout */
-         for (uint32_t i = 0; i < 3; i++) {
+         for (uint32_t i = 0; i < plane_count; i++) {
             base_addr[i] = args->iova +
                fdl_ubwc_offset(layouts[i], args->base_miplevel, args->base_array_layer);
          }
       } else {
-         for (uint32_t i = 0; i < 3; i++) {
+         for (uint32_t i = 0; i < plane_count; i++) {
             base_addr[i] = args->iova +
                fdl_surface_offset(layouts[i], args->base_miplevel, args->base_array_layer);
          }
@@ -240,8 +242,7 @@ fdl6_view_init(struct fdl6_view *view, const struct fdl_layout **layouts,
       fd6_texture_swap(args->format, (enum a6xx_tile_mode)layout->tile_mode, layout->is_mutable);
    enum a6xx_tile_mode tile_mode = (enum a6xx_tile_mode)fdl_tile_mode(layout, args->base_miplevel);
 
-   if (ubwc_enabled && util_format_is_yuv(args->format) &&
-       util_format_get_num_planes(args->format) == 2) {
+   if (ubwc_enabled && texture_format == FMT6_NV12_4R) {
       texture_format = FMT6_R8_G8B8_2PLANE_420_UNORM;
    }
 
@@ -318,8 +319,6 @@ fdl6_view_init(struct fdl6_view *view, const struct fdl_layout **layouts,
          if (args->chroma_offsets[1] == FDL_CHROMA_LOCATION_MIDPOINT)
             view->descriptor[0] |= A6XX_TEX_MEMOBJ_0_CHROMA_MIDPOINT_Y;
 
-         uint32_t plane_count = util_format_get_num_planes(args->format);
-
          if (ubwc_enabled) {
             view->descriptor[3] |= A6XX_TEX_MEMOBJ_3_FLAG;
          }
@@ -391,8 +390,6 @@ fdl6_view_init(struct fdl6_view *view, const struct fdl_layout **layouts,
                       A8XX_TEX_MEMOBJ_6_MIPLVLS(args->level_count - 1);
 
       if (multi_plane) {
-         uint32_t plane_count = util_format_get_num_planes(args->format);
-
          if (ubwc_enabled) {
             descriptor[4] |= A8XX_TEX_MEMOBJ_4_FLAG;
          }

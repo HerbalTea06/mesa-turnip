@@ -340,7 +340,8 @@ tu_physical_device_get_format_properties(
        /* We don't actually support tiling for this format, but we need to
         * fake it as it's required by VK_KHR_sampler_ycbcr_conversion.
         */
-       vk_format != VK_FORMAT_G8_B8_R8_3PLANE_420_UNORM) {
+       vk_format != VK_FORMAT_G8_B8_R8_3PLANE_420_UNORM &&
+       !tu_is_p010_format(vk_format)) {
       optimal = 0;
    }
 

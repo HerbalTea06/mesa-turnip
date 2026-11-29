@@ -308,7 +308,8 @@ tu_image_view_init(struct tu_device *device,
 bool
 tiling_possible(VkFormat format)
 {
-   if (format == VK_FORMAT_G8_B8_R8_3PLANE_420_UNORM ||
+   if (tu_is_p010_format(format) ||
+       format == VK_FORMAT_G8_B8_R8_3PLANE_420_UNORM ||
        format == VK_FORMAT_G8B8G8R8_422_UNORM ||
        format == VK_FORMAT_B8G8R8G8_422_UNORM)
       return false;
@@ -347,7 +348,7 @@ ubwc_possible(struct tu_device *device,
    /* no UBWC with compressed formats, E5B9G9R9, S8_UINT
     * (S8_UINT because separate stencil doesn't have UBWC-enable bit)
     */
-   if (vk_format_is_compressed(format) ||
+   if (vk_format_is_compressed(format) || tu_is_p010_format(format) ||
        format == VK_FORMAT_E5B9G9R9_UFLOAT_PACK32 ||
        format == VK_FORMAT_S8_UINT)
       return false;
@@ -723,6 +724,8 @@ tu_image_init(struct tu_device *device, struct tu_image *image,
     */
    bool force_ubwc = false;
    if (modifier == DRM_FORMAT_MOD_QCOM_COMPRESSED) {
+      if (!tiling_possible(image->vk.format))
+         return VK_ERROR_FORMAT_NOT_SUPPORTED;
       assert(!force_linear_tile);
       ubwc_enabled = true;
       force_ubwc = true;
@@ -770,13 +773,18 @@ tu_image_init(struct tu_device *device, struct tu_image *image,
          if (image->vk.mip_levels != 1 || image->vk.extent.depth != 1)
             return vk_error(device, VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT);
 
-         plane_layout.offset = plane_layouts[i].offset;
-         plane_layout.pitch = plane_layouts[i].rowPitch;
-         /* arrayPitch is intentionally not consumed here. fdl6_layout_image
-          * deterministically computes layer_size from the imported pitch,
-          * format, and tiling mode. The per-layer stride is not an independent
-          * parameter, it is fully determined by the single-mip slice layout.
-          */
+         const VkSubresourceLayout &imported = plane_layouts[i];
+         if (imported.offset > UINT32_MAX || imported.rowPitch > UINT32_MAX ||
+             imported.rowPitch < uint64_t(util_format_get_stride(format, width0)) * image->vk.samples)
+            return VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT;
+         if (tile_mode == TILE6_LINEAR) {
+            const uint32_t rows = align(util_format_get_nblocksy(format, height0), 4);
+            if ((imported.offset & 63) || imported.rowPitch * rows > UINT32_MAX - imported.offset)
+               return VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT;
+         }
+
+         plane_layout.offset = imported.offset;
+         plane_layout.pitch = imported.rowPitch;
       }
 
       layout->tile_mode = tile_mode;
@@ -805,6 +813,17 @@ tu_image_init(struct tu_device *device, struct tu_image *image,
                              &params, plane_layouts ? &plane_layout : NULL)) {
          assert(plane_layouts); /* can only fail with explicit layout */
          return vk_error(device, VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT);
+      }
+
+      if (plane_layouts && layout->tile_mode == TILE6_LINEAR && image->vk.array_layers > 1) {
+         const uint64_t stride = plane_layouts[i].arrayPitch ?: layout->layer_size;
+         const uint32_t extra_layers = image->vk.array_layers - 1;
+         if (stride < layout->layer_size || (stride & 4095) || layout->size > UINT32_MAX ||
+             stride > (UINT32_MAX - layout->size) / extra_layers)
+            return VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT;
+
+         layout->layer_size = stride;
+         layout->size += stride * extra_layers;
       }
 
       if (TU_DEBUG(LAYOUT))
@@ -985,11 +1004,19 @@ tu_CreateImage(VkDevice _device,
          image->vk.compr_flags & VK_IMAGE_COMPRESSION_DISABLED_EXT;
 
       if (mod_info) {
-         modifier = DRM_FORMAT_MOD_LINEAR;
          for (unsigned i = 0; i < mod_info->drmFormatModifierCount; i++) {
-            if (mod_info->pDrmFormatModifiers[i] == DRM_FORMAT_MOD_QCOM_COMPRESSED &&
-                !compression_disabled)
-               modifier = DRM_FORMAT_MOD_QCOM_COMPRESSED;
+            uint64_t candidate = mod_info->pDrmFormatModifiers[i];
+            if (candidate == DRM_FORMAT_MOD_QCOM_COMPRESSED &&
+                !compression_disabled && tiling_possible(image->vk.format)) {
+               modifier = candidate;
+               break;
+            }
+            if (candidate == DRM_FORMAT_MOD_LINEAR)
+               modifier = candidate;
+         }
+         if (modifier == DRM_FORMAT_MOD_INVALID) {
+            result = VK_ERROR_FORMAT_NOT_SUPPORTED;
+            goto fail;
          }
       } else {
          modifier = drm_explicit_info->drmFormatModifier;

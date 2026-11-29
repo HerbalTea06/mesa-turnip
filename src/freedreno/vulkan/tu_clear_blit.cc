@@ -2200,7 +2200,16 @@ copy_format(VkFormat vk_format, VkImageAspectFlags aspect_mask)
    /* For VK_FORMAT_D32_SFLOAT_S8_UINT and YCbCr formats use our existing helpers */
    if (vk_format == VK_FORMAT_D32_SFLOAT_S8_UINT ||
        vk_format_get_ycbcr_info(vk_format))
-      return tu_aspects_to_plane(vk_format, aspect_mask);
+      format = tu_aspects_to_plane(vk_format, aspect_mask);
+
+   switch (format) {
+   case PIPE_FORMAT_X6R10_UNORM:
+      return PIPE_FORMAT_R16_UINT;
+   case PIPE_FORMAT_X6R10X6G10_UNORM:
+      return PIPE_FORMAT_R16G16_UINT;
+   default:
+      break;
+   }
 
    if (vk_format == VK_FORMAT_R64_SINT || vk_format == VK_FORMAT_R64_UINT) {
       return PIPE_FORMAT_R32G32_UINT;
@@ -4289,7 +4298,14 @@ clear_image_cp_blit(struct tu_cmd_buffer *cmd,
    } else {
       format = tu_aspects_to_plane(image->vk.format, aspect_mask);
    }
-   if (format == PIPE_FORMAT_R64_SINT || format == PIPE_FORMAT_R64_UINT) {
+   VkClearValue packed = {};
+   if (format == PIPE_FORMAT_X6R10_UNORM || format == PIPE_FORMAT_X6R10X6G10_UNORM) {
+      packed.color.uint32[0] = tu_pack_float32_for_unorm(clear_value->color.float32[0], 10) << 6;
+      if (format == PIPE_FORMAT_X6R10X6G10_UNORM)
+         packed.color.uint32[1] = tu_pack_float32_for_unorm(clear_value->color.float32[1], 10) << 6;
+      format = copy_format(image->vk.format, aspect_mask);
+      clear_value = &packed;
+   } else if (format == PIPE_FORMAT_R64_SINT || format == PIPE_FORMAT_R64_UINT) {
       format = PIPE_FORMAT_R32G32_UINT;
    }
 
@@ -4412,7 +4428,7 @@ use_generic_clear_for_image_clear(struct tu_cmd_buffer *cmd,
                                   struct tu_image *image)
 {
    const struct fd_dev_info *info = cmd->device->physical_device->info;
-   return info->props.has_generic_clear &&
+   return info->props.has_generic_clear && !tu_is_p010_format(image->vk.format) &&
           /* Clearing VK_FORMAT_R8G8_* with fast-clear value, certain
            * dimensions (e.g. 960x540), and having GMEM renderpass afterwards
            * may lead to a GPU fault on A7XX.
