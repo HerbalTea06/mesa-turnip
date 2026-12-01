@@ -26,7 +26,9 @@ struct tu_wddm_device {
    D3DKMT_HANDLE adapter;
    D3DKMT_HANDLE device;
    D3DKMT_CREATEPAGINGQUEUE paging;
-   D3DKMT_HANDLE context;
+   D3DKMT_HANDLE contexts[2];
+   D3DKMT_HANDLE pending_context;
+   uint32_t compute_node;
    std::mutex submit_mutex;
    std::mutex residency_mutex;
    std::unique_ptr<wddm_submit_storage> storage;
@@ -48,7 +50,9 @@ struct tu_wddm_device {
          unregister.Handle = trim_handle;
          D3DKMTUnregisterTrimNotification(&unregister);
       }
-      if (context) {
+      for (auto context : contexts) {
+         if (!context)
+            continue;
          D3DKMT_DESTROYCONTEXT destroy = {context};
          D3DKMTDestroyContext(&destroy);
       }
@@ -150,6 +154,12 @@ wddm_query(LUID luid, tu_wddm_device *device, tu_wddm_adapter *adapter)
        caps.abi_minor < QCDX_ABI_MINOR || (caps.features & required) != required)
       return VK_ERROR_INCOMPATIBLE_DRIVER;
 
+   if (caps.features & QCDX_CAP_COMPUTE_NODE) {
+      unsigned copy = (caps.features & QCDX_COPY_NODE_MASK) >> QCDX_COPY_NODE_SHIFT;
+      if (!copy || copy > 2)
+         return VK_ERROR_INCOMPATIBLE_DRIVER;
+      device->compute_node = adapter->compute_node = copy + 1;
+   }
    uint64_t bank_bit;
    if (!wddm_param(*device, MSM_PARAM_HIGHEST_BANK_BIT, &bank_bit) ||
        bank_bit >= 64 || !wddm_param(*device, MSM_PARAM_GMEM_BASE, &adapter->gmem_base) ||
@@ -453,9 +463,9 @@ tu_wddm_bo_create(tu_wddm_device *device, uint64_t size, tu_wddm_bo *out, bool g
 }
 
 static VkResult
-wddm_execute(tu_wddm_device *device, drm_msm_gem_submit *batch, uint64_t address, uint32_t bytes)
+wddm_execute(tu_wddm_device *device, D3DKMT_HANDLE context, drm_msm_gem_submit *batch, uint64_t address, uint32_t bytes)
 {
-   int err = wddm_escape(*device, DRM_COMMAND_BASE + DRM_MSM_GEM_SUBMIT, batch, device->context);
+   int err = wddm_escape(*device, DRM_COMMAND_BASE + DRM_MSM_GEM_SUBMIT, batch, context);
    if (err == -12)
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
    if (err == -22 || err == -2 || err == -13)
@@ -470,18 +480,19 @@ wddm_execute(tu_wddm_device *device, drm_msm_gem_submit *batch, uint64_t address
    submit.Commands = address;
    submit.CommandLength = bytes;
    submit.BroadcastContextCount = 1;
-   submit.BroadcastContext[0] = device->context;
+   submit.BroadcastContext[0] = context;
    submit.pPrivateDriverData = &ticket;
    submit.PrivateDriverDataSize = sizeof(ticket);
    NTSTATUS status = D3DKMTSubmitCommand(&submit);
    if (status != STATUS_SUCCESS) {
       wddm_device_status(*device, status);
       ticket.operation = QCDX_RENDER_SUBMIT;
-      if (device->lost || wddm_escape(*device, QCDX_NR_CANCEL_SUBMIT, &ticket, device->context))
+      if (device->lost || wddm_escape(*device, QCDX_NR_CANCEL_SUBMIT, &ticket, context))
          return wddm_lose_device(device);
       return VK_ERROR_INITIALIZATION_FAILED;
    }
 
+   device->pending_context = context;
    device->pending_fence = batch->fence;
    return VK_SUCCESS;
 }
@@ -496,7 +507,7 @@ tu_wddm_retire(tu_wddm_device *device)
       return VK_ERROR_DEVICE_LOST;
    int err;
    do {
-      err = wddm_escape(*device, DRM_COMMAND_BASE + DRM_MSM_WAIT_FENCE, &wait, device->context);
+      err = wddm_escape(*device, DRM_COMMAND_BASE + DRM_MSM_WAIT_FENCE, &wait, device->pending_context);
    } while (err == -11 && tu_wddm_device_check_status(device) == VK_SUCCESS);
    if (err)
       return wddm_lose_device(device);
@@ -527,32 +538,35 @@ tu_wddm_device_check_status(tu_wddm_device *device)
 }
 
 static VkResult
-wddm_ensure_context(tu_wddm_device *device)
+wddm_ensure_context(tu_wddm_device *device, bool compute)
 {
    if (device->lost)
       return VK_ERROR_DEVICE_LOST;
-   if (device->context)
+   if (compute && !device->compute_node)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   if (device->contexts[compute])
       return VK_SUCCESS;
    D3DKMT_CREATECONTEXTVIRTUAL create = {};
    create.hDevice = device->device;
+   create.NodeOrdinal = compute ? device->compute_node : 0;
    create.EngineAffinity = 1;
    create.ClientHint = D3DKMT_CLIENTHINT_VULKAN;
    if (!wddm_device_status(*device, D3DKMTCreateContextVirtual(&create)))
       return device->lost ? VK_ERROR_DEVICE_LOST : VK_ERROR_INITIALIZATION_FAILED;
-   device->context = create.hContext;
+   device->contexts[compute] = create.hContext;
    return VK_SUCCESS;
 }
 
 VkResult
-tu_wddm_context_create(tu_wddm_device *device)
+tu_wddm_context_create(tu_wddm_device *device, bool compute)
 {
    std::lock_guard<std::mutex> lock(device->submit_mutex);
-   return wddm_ensure_context(device);
+   return wddm_ensure_context(device, compute);
 }
 
 VkResult
 tu_wddm_submit(tu_wddm_device *device, const tu_wddm_submit_bo *bos,
-               uint32_t bo_count, const tu_wddm_ib *ibs, uint32_t ib_count)
+               uint32_t bo_count, const tu_wddm_ib *ibs, uint32_t ib_count, bool compute)
 {
    std::lock_guard<std::mutex> lock(device->submit_mutex);
    if (device->lost || device->pending_fence)
@@ -597,7 +611,7 @@ tu_wddm_submit(tu_wddm_device *device, const tu_wddm_submit_bo *bos,
       storage.cmds[i] = {MSM_SUBMIT_CMD_BUF, ib.bo_index, ib.offset, ib.size, 0, 0, 0};
    }
 
-   VkResult ctx = wddm_ensure_context(device);
+   VkResult ctx = wddm_ensure_context(device, compute);
    if (ctx != VK_SUCCESS)
       return ctx;
 
@@ -646,7 +660,7 @@ tu_wddm_submit(tu_wddm_device *device, const tu_wddm_submit_bo *bos,
       batch.fence_fd = -1;
       uint64_t address = bos[ibs[0].bo_index].bo->iova + ibs[0].offset;
       std::atomic_thread_fence(std::memory_order_seq_cst);
-      result = wddm_execute(device, &batch, address, ibs[0].size);
+      result = wddm_execute(device, device->contexts[compute], &batch, address, ibs[0].size);
    }
    if (result == VK_SUCCESS) {
       device->active_allocations = allocations;

@@ -316,8 +316,9 @@ reserve_retirement_array(std::unique_ptr<T[]> &array, uint32_t &capacity, uint32
 }
 
 static VkResult
-submit_entries(tu_device *dev, wddm_submit *submit, struct vk_sync_signal *signals, uint32_t signal_count)
+submit_entries(tu_queue *queue, wddm_submit *submit, struct vk_sync_signal *signals, uint32_t signal_count)
 {
+   tu_device *dev = queue->device;
    auto *backend = dev->wddm;
    auto &retirement = backend->retirement;
    if (signal_count) {
@@ -352,7 +353,8 @@ submit_entries(tu_device *dev, wddm_submit *submit, struct vk_sync_signal *signa
       unsigned n = MIN2(count, ARRAY_SIZE(ibs));
       for (unsigned j = 0; j < n; ++j)
          ibs[j] = {entries[j].bo->submit_bo_list_idx, entries[j].offset, entries[j].size};
-      VkResult result = tu_wddm_submit(backend->device, retirement.bos.get(), retirement.bo_count, ibs, n);
+      VkResult result = tu_wddm_submit(backend->device, retirement.bos.get(), retirement.bo_count, ibs, n,
+                                       queue->vk.queue_family_index != 0);
       if (result != VK_SUCCESS)
          return result;
       count -= n;
@@ -382,7 +384,7 @@ queue_submit(tu_queue *queue, void *data, struct vk_sync_wait *waits, uint32_t w
       return VK_ERROR_DEVICE_LOST;
    if (!util_dynarray_num_elements(&submit->entries, tu_cs_entry))
       return vk_sync_signal_many(&dev->vk, signal_count, signals);
-   result = submit_entries(dev, submit, signals, signal_count);
+   result = submit_entries(queue, submit, signals, signal_count);
    if (result != VK_SUCCESS) {
       finish_retirement(dev, false);
       return vk_device_set_lost(&dev->vk, "WDDM queue submission failed (%d)", result);
@@ -423,7 +425,9 @@ static const tu_knl wddm_knl = {
    .device_get_gpu_timestamp = [](tu_device *, uint64_t *) { return -1; },
    .device_get_suspend_count = [](tu_device *, uint64_t *) { return -1; },
    .device_check_status = device_status,
-   .submitqueue_new = [](tu_device *dev, tu_queue *) { return int(tu_wddm_context_create(dev->wddm->device)); },
+   .submitqueue_new = [](tu_device *dev, tu_queue *q) {
+      return int(tu_wddm_context_create(dev->wddm->device, q->vk.queue_family_index != 0));
+   },
    .submitqueue_close = [](tu_device *, tu_queue *) {},
    .bo_init = bo_init,
    .bo_init_dmabuf = [](tu_device *, tu_bo **, uint64_t, uint64_t, tu_bo_alloc_flags, int) {
@@ -479,6 +483,15 @@ add_adapter(void *data, const tu_wddm_adapter *adapter)
    if (result != VK_SUCCESS) {
       vk_free(&instance->vk.alloc, dev);
       return result;
+   }
+   /* Both WDDM contexts submit to the same general-purpose CP. VidSch
+    * accounts compute separately while the existing worker retires in order. */
+   if (adapter->compute_node) {
+      static const VkQueueFamilyProperties compute = {
+         VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT, 1, 48, {1, 1, 1}
+      };
+      assert(dev->num_queue_families == 1 && !dev->has_sparse);
+      dev->queue_families[dev->num_queue_families++] = {TU_QUEUE_GFX, &compute};
    }
    auto &ext = dev->vk.supported_extensions;
    ext.KHR_external_fence_fd = false;
