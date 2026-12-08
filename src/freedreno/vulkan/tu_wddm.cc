@@ -17,7 +17,7 @@
 #include <msm_drm_k.h>
 
 struct wddm_submit_storage {
-   D3DKMT_HANDLE handles[2][QCDX_MAX_SUBMIT_BOS];
+   D3DKMT_HANDLE handles[3][QCDX_MAX_SUBMIT_BOS];
    drm_msm_gem_submit_bo buffers[QCDX_MAX_SUBMIT_BOS];
    drm_msm_gem_submit_cmd cmds[TU_WDDM_MAX_IBS];
 };
@@ -587,7 +587,7 @@ tu_wddm_submit(tu_wddm_device *device, const tu_wddm_submit_bo *bos,
       const tu_wddm_bo *bo = bos[i].bo;
       if (!bo || !bo->allocation || !bo->handle || !bo->iova)
          return VK_ERROR_INITIALIZATION_FAILED;
-      allocations[i] = bo->allocation;
+      storage.handles[2][i] = bo->allocation;
       storage.buffers[i] = {uint32_t(MSM_SUBMIT_BO_READ | (bos[i].write ? MSM_SUBMIT_BO_WRITE : 0)),
                             bo->handle, bo->iova};
    }
@@ -605,20 +605,31 @@ tu_wddm_submit(tu_wddm_device *device, const tu_wddm_submit_bo *bos,
    if (ctx != VK_SUCCESS)
       return ctx;
 
+   auto *requested = storage.handles[2];
+   std::sort(requested, requested + bo_count);
    uint64_t serial;
-   uint32_t reused;
+   uint32_t reused = 0;
    {
       std::lock_guard<std::mutex> residency(device->residency_mutex);
       serial = device->trim_serial;
-      reused = std::min(device->cached_count, bo_count);
-      if (reused) {
-         auto same = std::mismatch(allocations, allocations + reused, device->cached_allocations);
-         reused = same.first - allocations;
+      auto *cached = device->cached_allocations;
+      if (device->cached_count)
+         std::sort(cached, cached + device->cached_count);
+      uint32_t previous = 0, pending = 0, missing = 0, discarded = 0;
+      while (pending < bo_count || previous < device->cached_count) {
+         if (previous == device->cached_count ||
+             (pending < bo_count && requested[pending] < cached[previous])) {
+            requested[missing++] = requested[pending++];
+         } else if (pending == bo_count || cached[previous] < requested[pending]) {
+            cached[discarded++] = cached[previous++];
+         } else {
+            allocations[reused++] = requested[pending++];
+            ++previous;
+         }
       }
-      if (reused < device->cached_count) {
-         if (!wddm_evict(device, device->cached_allocations + reused, device->cached_count - reused))
-            return VK_ERROR_DEVICE_LOST;
-      }
+      if (!wddm_evict(device, cached, discarded))
+         return VK_ERROR_DEVICE_LOST;
+      std::copy_n(requested, missing, allocations + reused);
       device->cached_count = 0;
    }
 
