@@ -37,7 +37,7 @@ struct tu_wddm_device {
    uint64_t trim_serial = 0;
    void *trim_handle = nullptr;
    uint32_t pending_fence = 0;
-   uint32_t active_count = 0, cacheable_count = 0;
+   uint32_t active_count = 0;
    uint64_t active_serial = 0;
    D3DKMT_HANDLE *active_allocations = nullptr;
    uint64_t minimum_address;
@@ -514,7 +514,7 @@ tu_wddm_retire(tu_wddm_device *device)
 
    std::lock_guard<std::mutex> residency(device->residency_mutex);
    uint32_t keep = device->trim_handle && device->active_serial == device->trim_serial ?
-                   device->cacheable_count : 0;
+                   device->active_count : 0;
    if (!wddm_evict(device, device->active_allocations + keep, device->active_count - keep))
       return VK_ERROR_DEVICE_LOST;
    device->cached_allocations = device->active_allocations;
@@ -583,21 +583,11 @@ tu_wddm_submit(tu_wddm_device *device, const tu_wddm_submit_bo *bos,
    /* The trim callback can still evict the previous handle list. */
    auto *allocations = device->cached_allocations == storage.handles[0] ?
                        storage.handles[1] : storage.handles[0];
-   uint64_t cache_bytes_left = 64 * 1024 * 1024;
-   uint32_t cacheable = 0;
-   uint32_t transient = bo_count;
    for (uint32_t i = 0; i < bo_count; ++i) {
       const tu_wddm_bo *bo = bos[i].bo;
       if (!bo || !bo->allocation || !bo->handle || !bo->iova)
          return VK_ERROR_INITIALIZATION_FAILED;
-      /* VidMM handles can be partitioned independently of GEM submit indices.
-       * Leave room for later small BOs when an allocation exceeds the budget. */
-      if (bo->size <= cache_bytes_left) {
-         cache_bytes_left -= bo->size;
-         allocations[cacheable++] = bo->allocation;
-      } else {
-         allocations[--transient] = bo->allocation;
-      }
+      allocations[i] = bo->allocation;
       storage.buffers[i] = {uint32_t(MSM_SUBMIT_BO_READ | (bos[i].write ? MSM_SUBMIT_BO_WRITE : 0)),
                             bo->handle, bo->iova};
    }
@@ -620,7 +610,7 @@ tu_wddm_submit(tu_wddm_device *device, const tu_wddm_submit_bo *bos,
    {
       std::lock_guard<std::mutex> residency(device->residency_mutex);
       serial = device->trim_serial;
-      reused = std::min(device->cached_count, cacheable);
+      reused = std::min(device->cached_count, bo_count);
       if (reused) {
          auto same = std::mismatch(allocations, allocations + reused, device->cached_allocations);
          reused = same.first - allocations;
@@ -665,7 +655,6 @@ tu_wddm_submit(tu_wddm_device *device, const tu_wddm_submit_bo *bos,
    if (result == VK_SUCCESS) {
       device->active_allocations = allocations;
       device->active_count = active;
-      device->cacheable_count = cacheable;
       device->active_serial = serial;
    } else if (!device->lost && !wddm_evict(device, allocations, active)) {
       return VK_ERROR_DEVICE_LOST;
