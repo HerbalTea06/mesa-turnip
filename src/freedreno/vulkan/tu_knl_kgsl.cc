@@ -1023,7 +1023,8 @@ kgsl_syncobj_wait_any(struct tu_device* device, struct kgsl_syncobj **syncobjs, 
    struct u_vector poll_fds = { 0 };
    uint32_t lowest_timestamp = 0;
 
-   if (convert_ts_to_fd || num_fds > 0)
+   const bool use_poll = convert_ts_to_fd || num_fds > 0;
+   if (use_poll)
       u_vector_init(&poll_fds, 4, sizeof(struct pollfd));
 
    uint32_t owned_fds = 0;
@@ -1069,7 +1070,7 @@ kgsl_syncobj_wait_any(struct tu_device* device, struct kgsl_syncobj **syncobjs, 
       }
    }
 
-   if (u_vector_length(&poll_fds) == 0) {
+   if (!use_poll) {
       result = wait_timestamp_safe(device, queue->msm_queue_id, lowest_timestamp, MIN2(abs_timeout_ns, INT64_MAX));
    } else {
       int ret, i;
@@ -1985,7 +1986,6 @@ tu_knl_kgsl_load(struct tu_instance *instance, int fd)
    device->sync_types[2] = NULL;
 
    device->heap.size = tu_get_system_heap_size(device);
-   device->heap.used = 0u;
    device->heap.flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
 
    device->has_set_iova = kgsl_is_memory_type_supported(
