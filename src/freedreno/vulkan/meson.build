@@ -103,7 +103,23 @@ tu_link_with = []
 tu_deps = []
 tu_flags = [sse2_args]
 
-tu_wsi = false
+with_tu_wddm = freedreno_kmds.contains('wddm')
+if with_tu_wddm and (host_machine.system() != 'windows' or freedreno_kmds.length() != 1)
+  error('The Turnip WDDM backend requires a Windows target and -Dfreedreno-kmds=wddm')
+endif
+if with_tu_wddm
+  qcdx_abi_dir = meson.get_external_property('qcdx_abi_include_dir', '')
+  qcdx_includes = qcdx_abi_dir == '' ? [] : [include_directories(qcdx_abi_dir)]
+  if not cpp.has_header('qcdx_escape.h', include_directories : qcdx_includes) or not cpp.has_header('msm_drm_k.h', include_directories : qcdx_includes)
+    error('Set qcdx_abi_include_dir to the directory containing qcdx_escape.h and msm_drm_k.h')
+  endif
+  tu_flags += '-DTU_HAS_WDDM'
+  libtu_files += files('tu_wddm.cc', 'tu_knl_wddm.cc')
+  libtu_includes += qcdx_includes
+  tu_deps += [cpp.find_library('dxgi'), cpp.find_library('gdi32')]
+endif
+
+tu_wsi = with_platform_windows and with_tu_wddm
 
 if with_platform_x11
   tu_deps += dep_xcb_dri3
@@ -199,6 +215,10 @@ if cpp.get_id() == 'gcc'
   tu_cpp_args += cpp.get_supported_arguments(['-Wno-misleading-indentation'])
 endif
 
+if with_tu_wddm
+  libtu_files += import('windows').compile_resources('tu_wddm_version.rc')
+endif
+
 libvulkan_freedreno = shared_library(
   'vulkan_freedreno',
   [libtu_files, tu_drirc, tu_entrypoints, tu_tracepoints, freedreno_xml_header_files, sha1_h, u_format_pack_h, bvh_spv],
@@ -228,6 +248,7 @@ libvulkan_freedreno = shared_library(
   gnu_symbol_visibility : 'hidden',
   link_args : [vulkan_icd_link_args, ld_args_bsymbolic, ld_args_gc_sections, ld_args_build_id],
   link_depends : vulkan_icd_link_depends,
+  vs_module_defs : vulkan_api_def,
   install : true,
 )
 

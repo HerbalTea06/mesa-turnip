@@ -3,11 +3,14 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include "tu_cs.h"
+
+#if TU_BREADCRUMBS_ENABLED
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <pthread.h>
 #include <sys/socket.h>
 
-#include "tu_cs.h"
 #include "tu_device.h"
 
 /* A simple implementations of breadcrumbs tracking of GPU progress
@@ -107,10 +110,7 @@ emit_pkt7(struct tu_cs *cs, uint8_t opcode, uint16_t cnt)
 void
 tu_breadcrumbs_init(struct tu_device *device)
 {
-   const char *breadcrumbs_opt = NULL;
-#if TU_BREADCRUMBS_ENABLED
-   breadcrumbs_opt = os_get_option("TU_BREADCRUMBS");
-#endif
+   const char *breadcrumbs_opt = os_get_option("TU_BREADCRUMBS");
 
    device->breadcrumbs_ctx = NULL;
    if (!breadcrumbs_opt) {
@@ -219,3 +219,4 @@ tu_cs_emit_sync_breadcrumb(struct tu_cs *cs, uint8_t opcode, uint16_t cnt)
    if (before_packet)
       cs->breadcrumb_emit_after = cnt;
 }
+#endif

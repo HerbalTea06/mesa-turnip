@@ -52,6 +52,10 @@
 #include "tu_rmv.h"
 #include "tu_tracepoints.h"
 #include "tu_wsi.h"
+#ifdef TU_HAS_WDDM
+#include "tu_wddm.h"
+#include <qcdx_vulkan.h>
+#endif
 
 #ifdef TU_WSI_PLATFORM
 #include "wsi_common.h"
@@ -167,6 +171,9 @@ static const struct vk_instance_extension_table tu_instance_extensions_supported
 #endif
 #ifdef VK_USE_PLATFORM_WAYLAND_KHR
    .KHR_wayland_surface                 = true,
+#endif
+#if defined(VK_USE_PLATFORM_WIN32_KHR) && defined(TU_HAS_WDDM)
+   .KHR_win32_surface                   = true,
 #endif
 #ifdef VK_USE_PLATFORM_XCB_KHR
    .KHR_xcb_surface                     = true,
@@ -1782,9 +1789,8 @@ tu_physical_device_init(struct tu_physical_device *device,
 
    device->expose_double_threadsize = info.props.supports_double_threadsize && !instance->drirc.misc.restrict_subgroup_size_64;
 
-   device->level1_dcache_size = util_cache_granularity();
    device->has_cached_non_coherent_memory =
-      device->level1_dcache_size > 0 && !DETECT_ARCH_ARM;
+      !DETECT_OS_WINDOWS && !DETECT_ARCH_ARM && util_cache_granularity() > 0;
    device->preferred_uncached_as_cached_index = -1;
 
    device->memory.type_count = 1;
@@ -1837,8 +1843,12 @@ tu_physical_device_init(struct tu_physical_device *device,
    /* kgsl leaves local_major/minor zeroed, which is fine as it only ever
     * exposes a single device.
     */
+#ifdef TU_HAS_WDDM
+   device->memory_budget = vk_memory_budget_acquire(device->wddm_luid);
+#else
    device->memory_budget = vk_memory_budget_acquire(
       makedev(device->local_major, device->local_minor));
+#endif
    if (!device->memory_budget) {
       result = vk_startup_errorf(instance, VK_ERROR_OUT_OF_HOST_MEMORY,
                                  "memory budget alloc fail");
@@ -1944,7 +1954,8 @@ tu_physical_device_finish(struct tu_physical_device *device)
    tu_wsi_finish(device);
 #endif
 
-   close(device->local_fd);
+   if (device->local_fd != -1)
+      close(device->local_fd);
    if (device->master_fd != -1)
       close(device->master_fd);
 
@@ -2024,8 +2035,10 @@ tu_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
       return vk_error(NULL, result);
    }
 
+#if defined(TU_HAS_MSM) || defined(TU_HAS_VIRTIO)
    instance->vk.physical_devices.try_create_for_drm =
       tu_physical_device_try_create;
+#endif
    instance->vk.physical_devices.enumerate = tu_enumerate_devices;
    instance->vk.physical_devices.destroy = tu_destroy_physical_device;
 
@@ -2461,6 +2474,9 @@ tu_create_copy_timestamp_cs(struct tu_u_trace_submission_data *submission_data,
             &device->vk.alloc, sizeof(struct tu_copy_timestamp_data), 8,
             VK_SYSTEM_ALLOCATION_SCOPE_DEVICE));
 
+      if (!submission_data->timestamp_copy_data)
+         return VK_ERROR_OUT_OF_HOST_MEMORY;
+
       tu_cs_init(&submission_data->timestamp_copy_data->cs, device,
                  TU_CS_MODE_GROW, cs_size, "trace copy timestamp cs");
       u_trace_init(&submission_data->timestamp_copy_data->trace,
@@ -2547,8 +2563,9 @@ tu_u_trace_submission_data_create(
    }
 
    if (trace_chunks_to_copy > 0) {
-      tu_create_copy_timestamp_cs(data, cmd_buffers, cmd_buffer_count,
-                                  trace_chunks_to_copy);
+      if (tu_create_copy_timestamp_cs(data, cmd_buffers, cmd_buffer_count,
+                                      trace_chunks_to_copy) != VK_SUCCESS)
+         goto fail;
    }
 
    return VK_SUCCESS;
@@ -2834,7 +2851,7 @@ tu_device_destroy_mutexes(struct tu_device *device)
 
    u_rwlock_destroy(&device->dma_bo_lock);
    u_rwlock_destroy(&device->vm_bind_fence_lock);
-   pthread_mutex_destroy(&device->submit_mutex);
+   mtx_destroy(&device->submit_mutex);
 
    if (device->physical_device->has_set_iova) {
       mtx_destroy(&device->vma_mutex);
@@ -2926,9 +2943,20 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
    device->instance = physical_device->instance;
    device->physical_device = physical_device;
    device->device_idx = device->physical_device->device_count++;
+#ifdef TU_HAS_WDDM
+   vk_foreach_struct_const (sType, ext, pCreateInfo->pNext) {
+      if (sType == QCDX_VULKAN_DEVICE_CREATE_INFO)
+         device->wddm_disable_extra_threads =
+            static_cast<const QcdxVulkanDeviceCreateInfo *>(ext)->disableExtraThreads;
+   }
+   if (device->wddm_disable_extra_threads &&
+       device->vk.submit_mode != VK_QUEUE_SUBMIT_MODE_DEFERRED)
+      device->vk.submit_mode = VK_QUEUE_SUBMIT_MODE_IMMEDIATE;
+#endif
 
    result = tu_drm_device_init(device);
    if (result != VK_SUCCESS) {
+      vk_device_finish(&device->vk);
       vk_free(&device->vk.alloc, device);
       return result;
    }
@@ -2958,7 +2986,7 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
 
    u_rwlock_init(&device->dma_bo_lock);
    u_rwlock_init(&device->vm_bind_fence_lock);
-   pthread_mutex_init(&device->submit_mutex, NULL);
+   mtx_init(&device->submit_mutex, mtx_plain);
    device->vm_bind_fence_fd = -1;
 
    if (physical_device->has_set_iova) {
@@ -3096,12 +3124,12 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
    }
 
    tu_bo_suballocator_init(&device->event_suballoc, device,
-      getpagesize(), TU_BO_ALLOC_INTERNAL_RESOURCE,
+      os_page_size, TU_BO_ALLOC_INTERNAL_RESOURCE,
       "event_suballoc");
 
    tu_bo_suballocator_init(
       &device->vis_stream_suballocator, device,
-      getpagesize(),
+      os_page_size,
       static_cast<enum tu_bo_alloc_flags>(TU_BO_ALLOC_INTERNAL_RESOURCE |
                                           TU_BO_ALLOC_ALLOW_DUMP),
       "vis_stream_suballoc");
@@ -3236,28 +3264,12 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
    tu_init_dbg_reg_stomper(device);
 
    /* Initialize a condition variable for timeline semaphore */
-   pthread_condattr_t condattr;
-   if (pthread_condattr_init(&condattr) != 0) {
+   if (u_cnd_monotonic_init(&device->timeline_cond) != thrd_success) {
       result = vk_startup_errorf(physical_device->instance,
                                  VK_ERROR_INITIALIZATION_FAILED,
-                                 "pthread condattr init");
+                                 "timeline condition variable initialization failed");
       goto fail_timeline_cond;
    }
-   if (pthread_condattr_setclock(&condattr, CLOCK_MONOTONIC) != 0) {
-      pthread_condattr_destroy(&condattr);
-      result = vk_startup_errorf(physical_device->instance,
-                                 VK_ERROR_INITIALIZATION_FAILED,
-                                 "pthread condattr clock setup");
-      goto fail_timeline_cond;
-   }
-   if (pthread_cond_init(&device->timeline_cond, &condattr) != 0) {
-      pthread_condattr_destroy(&condattr);
-      result = vk_startup_errorf(physical_device->instance,
-                                 VK_ERROR_INITIALIZATION_FAILED,
-                                 "pthread cond init");
-      goto fail_timeline_cond;
-   }
-   pthread_condattr_destroy(&condattr);
 
    device->use_z24uint_s8uint =
       physical_device->info->props.has_z24uint_s8uint &&
@@ -3373,6 +3385,10 @@ tu_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    if (!device)
       return;
 
+#ifdef TU_HAS_WDDM
+   if (device->wddm)
+      tu_wddm_drain(device->wddm);
+#endif
    tu_memory_trace_finish(device);
 
    if (FD_RD_DUMP(ENABLE))
@@ -3474,7 +3490,7 @@ tu_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
 
    u_vector_finish(&device->zombie_vmas);
 
-   pthread_cond_destroy(&device->timeline_cond);
+   u_cnd_monotonic_destroy(&device->timeline_cond);
    _mesa_hash_table_destroy(device->bo_sizes, NULL);
    vk_free(&device->vk.alloc, device->submit_bo_list);
    util_dynarray_fini(&device->dump_bo_list);
@@ -3739,6 +3755,10 @@ tu_AllocateMemory(VkDevice _device,
       vk_memory_budget_used(device->physical_device->memory_budget, 0);
    if (mem_heap_used > mem_heap->size)
       return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+#ifdef TU_HAS_WDDM
+   if (device->wddm && pAllocateInfo->allocationSize > mem_heap->size - mem_heap_used)
+      return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+#endif
 
    mem = static_cast<struct tu_device_memory *>(vk_device_memory_create(
       &device->vk, pAllocateInfo, pAllocator, sizeof(*mem)));

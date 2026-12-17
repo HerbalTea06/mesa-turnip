@@ -344,11 +344,11 @@ queue_submit_sparse(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
    struct tu_queue *queue = list_entry(_queue, struct tu_queue, vk);
    struct tu_device *device = queue->device;
 
-   pthread_mutex_lock(&device->submit_mutex);
-
    void *submit = tu_submit_create(device);
    if (!submit)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
+
+   mtx_lock(&device->submit_mutex);
 
    for (uint32_t i = 0; i < vk_submit->buffer_bind_count; i++) {
       const VkSparseBufferMemoryBindInfo *bind = &vk_submit->buffer_binds[i];
@@ -397,14 +397,14 @@ queue_submit_sparse(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
                       NULL);
 
    if (result != VK_SUCCESS) {
-      pthread_mutex_unlock(&device->submit_mutex);
+      mtx_unlock(&device->submit_mutex);
       goto out;
    }
 
    device->submit_count++;
 
-   pthread_mutex_unlock(&device->submit_mutex);
-   pthread_cond_broadcast(&queue->device->timeline_cond);
+   mtx_unlock(&device->submit_mutex);
+   u_cnd_monotonic_broadcast(&queue->device->timeline_cond);
 
 out:
    tu_submit_finish(device, submit);
@@ -435,7 +435,7 @@ queue_submit(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
    if (TU_DEBUG(LOG_SKIP_GMEM_OPS))
       tu_dbg_log_gmem_load_store_skips(device);
 
-   pthread_mutex_lock(&device->submit_mutex);
+   mtx_lock(&device->submit_mutex);
 
    struct tu_cmd_buffer **cmd_buffers =
       reinterpret_cast<struct tu_cmd_buffer **>(vk_submit->command_buffers);
@@ -443,13 +443,15 @@ queue_submit(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
 
    VkResult result =
       tu_insert_dynamic_cmdbufs(device, &cmd_buffers, &cmdbuf_count);
-   if (result != VK_SUCCESS)
+   if (result != VK_SUCCESS) {
+      mtx_unlock(&device->submit_mutex);
       return result;
+   }
 
    bool has_trace_points = false;
    static_assert(offsetof(struct tu_cmd_buffer, vk) == 0,
                  "vk must be first member of tu_cmd_buffer");
-   for (unsigned i = 0; i < vk_submit->command_buffer_count; i++) {
+   for (unsigned i = 0; i < cmdbuf_count; i++) {
       if (u_trace_enabled && u_trace_has_points(&cmd_buffers[i]->trace))
          has_trace_points = true;
    }
@@ -457,8 +459,10 @@ queue_submit(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
    struct tu_u_trace_submission_data *u_trace_submission_data = NULL;
 
    void *submit = tu_submit_create(device);
-   if (!submit)
+   if (!submit) {
+      result = VK_ERROR_OUT_OF_HOST_MEMORY;
       goto fail_create_submit;
+   }
 
    result = resolve_vis_stream_patchpoints(queue, submit, &dump_cmds,
                                            cmd_buffers, cmdbuf_count);
@@ -472,8 +476,10 @@ queue_submit(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
       goto out;
 
    if (has_trace_points) {
-      tu_u_trace_submission_data_create(
+      result = tu_u_trace_submission_data_create(
          device, cmd_buffers, cmdbuf_count, &u_trace_submission_data);
+      if (result != VK_SUCCESS)
+         goto out;
    }
 
    for (uint32_t i = 0; i < cmdbuf_count; i++) {
@@ -550,8 +556,6 @@ queue_submit(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
       fd_rd_output_end(rd_output);
    }
 
-   util_dynarray_fini(&dump_cmds);
-
 #ifdef HAVE_PERFETTO
    if (u_trace_should_process(&device->trace_context)) {
       for (int i = 0; i < vk_submit->command_buffer_count; i++)
@@ -565,10 +569,8 @@ queue_submit(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
                       vk_submit->signals, vk_submit->signal_count,
                       u_trace_submission_data);
 
-   if (result != VK_SUCCESS) {
-      pthread_mutex_unlock(&device->submit_mutex);
+   if (result != VK_SUCCESS)
       goto out;
-   }
 
    tu_debug_bos_print_stats(device);
 
@@ -595,15 +597,17 @@ queue_submit(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
 
    device->submit_count++;
 
-   pthread_mutex_unlock(&device->submit_mutex);
-   pthread_cond_broadcast(&queue->device->timeline_cond);
-
-   u_trace_context_process(&device->trace_context, false);
-
 out:
    tu_submit_finish(device, submit);
 
 fail_create_submit:
+   util_dynarray_fini(&dump_cmds);
+   mtx_unlock(&device->submit_mutex);
+   if (result == VK_SUCCESS) {
+      u_cnd_monotonic_broadcast(&device->timeline_cond);
+      u_trace_context_process(&device->trace_context, false);
+   }
+
    if (cmd_buffers != reinterpret_cast<struct tu_cmd_buffer **>(vk_submit->command_buffers))
       vk_free(&queue->device->vk.alloc, cmd_buffers);
 

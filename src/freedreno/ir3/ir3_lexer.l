@@ -27,15 +27,19 @@
 #include "ir3/ir3.h"
 #include "ir3_parser.h"
 
+#ifdef _WIN32
+#define YY_NO_UNISTD_H
+#endif
 #define YY_NO_INPUT
 #define YY_NO_UNPUT
 #define TOKEN(t) (ir3_yylval.tok = t)
 extern YYSTYPE ir3_yylval;
 extern void *ir3_parser_dead_ctx;
 extern char *current_line;
+extern bool ir3_input_error;
 
-const char *input_buffer = NULL;
-size_t input_buffer_len = 256;
+static const char *input_buffer;
+static size_t line_capacity;
 
 /**
  * Return up to max_size chars from the current input_buffer.  Reads a new
@@ -43,23 +47,42 @@ size_t input_buffer_len = 256;
  */
 static size_t yy_input(char *buf, size_t max_size)
 {
-  if (!input_buffer)
-    current_line = malloc(input_buffer_len);
-
-  if (!input_buffer || !strlen(input_buffer)) {
-    if (getline(&current_line, &input_buffer_len, ir3_yyin) < 0) {
-      if (ferror(ir3_yyin))
-        fprintf(stderr, "Could not read input:\n");
-    } else {
+   if (!input_buffer || !*input_buffer) {
+      size_t length = 0;
+      int ch;
+      while ((ch = fgetc(ir3_yyin)) != EOF) {
+         if (length + 1 >= line_capacity) {
+            if (line_capacity > SIZE_MAX / 2) {
+               ir3_input_error = true;
+               return 0;
+            }
+            size_t capacity = line_capacity ? 2 * line_capacity : 256;
+            char *line = realloc(current_line, capacity);
+            if (!line) {
+               ir3_input_error = true;
+               return 0;
+            }
+            current_line = line;
+            line_capacity = capacity;
+         }
+         current_line[length++] = ch;
+         if (ch == '\n')
+            break;
+      }
+      if (ferror(ir3_yyin)) {
+         ir3_input_error = true;
+         return 0;
+      }
+      if (!length)
+         return 0;
+      current_line[length] = 0;
       input_buffer = current_line;
-    }
-  }
+   }
 
-  size_t to_copy = MIN2(max_size, strlen(input_buffer));
-  memcpy(buf, input_buffer, to_copy);
-  input_buffer += to_copy;
-
-  return to_copy;
+   size_t copied = MIN2(max_size, strlen(input_buffer));
+   memcpy(buf, input_buffer, copied);
+   input_buffer += copied;
+   return copied;
 }
 
 #define YY_INPUT(buf, result, max_size) \
@@ -115,7 +138,7 @@ static int parse_reg(const char *str)
 
 %}
 
-%option noyywrap
+%option noyywrap never-interactive
 %option prefix="ir3_yy"
 
 %%

@@ -13,13 +13,18 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
+#ifdef _WIN32
+#include <io.h>
+#else
 #include <unistd.h>
+#endif
 
 #include "c11/threads.h"
 #include "util/detect_os.h"
 #include "util/log.h"
 #include "util/u_atomic.h"
 #include "util/u_debug.h"
+#include "util/u_string.h"
 
 static const struct debug_control fd_rd_dump_options[] = {
    { "enable", FD_RD_DUMP_ENABLE },
@@ -53,6 +58,8 @@ fd_rd_dump_env_init_once(void)
       output_path_value =
 #if DETECT_OS_ANDROID
          "/data/local/tmp";
+#elif DETECT_OS_WINDOWS
+         ".";
 #else
          "/tmp";
 #endif
@@ -257,7 +264,11 @@ fd_rd_output_update_trigger_count(struct fd_rd_output *output)
       return;
    }
 
+#ifdef _WIN32
+   if (_chsize_s(output->trigger_fd, 0) != 0) {
+#else
    if (ftruncate(output->trigger_fd, 0) < 0) {
+#endif
       mesa_loge("[fd_rd_output] failed to truncate the %s trigger file",
                 output->name);
       return;

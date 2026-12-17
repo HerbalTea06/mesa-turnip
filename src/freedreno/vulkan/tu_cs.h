@@ -231,11 +231,16 @@ struct tu_cs
    void mem_to_reg(struct fd_reg_pair reg, uint64_t va, struct tu_mem_to_reg_args args = {});
 };
 
+#if TU_BREADCRUMBS_ENABLED
 void
 tu_breadcrumbs_init(struct tu_device *device);
 
 void
 tu_breadcrumbs_finish(struct tu_device *device);
+#else
+static inline void tu_breadcrumbs_init(struct tu_device *) {}
+static inline void tu_breadcrumbs_finish(struct tu_device *) {}
+#endif
 
 void
 tu_cs_init(struct tu_cs *cs,

@@ -58,9 +58,8 @@
 #define DETECT_ARCH_X86 1
 #endif
 
-#if defined(__x86_64__) /* gcc */ || \
-    ((defined(_M_X64) || defined(_M_AMD64)) && !defined(_M_ARM64EC)) /* msvc */ || \
-    defined(__x86_64) /* Sun cc */
+#if !defined(_M_ARM64EC) && \
+    (defined(__x86_64__) || defined(_M_X64) || defined(_M_AMD64) || defined(__x86_64))
 #define DETECT_ARCH_X86_64 1
 #endif
 

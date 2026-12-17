@@ -1,10 +1,10 @@
 # Copyright © 2020 Google, Inc
 # SPDX-License-Identifier: MIT
 
-prog_isaspec_decode = find_program('decode.py')
+prog_isaspec_decode = [prog_python, files('decode.py')]
 idep_isaspec_decode = declare_dependency(include_directories : include_directories('.'))
 
-prog_isaspec_encode = find_program('encode.py')
+prog_isaspec_encode = [prog_python, files('encode.py')]
 
 isaspec_py_deps = files('isa.py')
 

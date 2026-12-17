@@ -755,6 +755,10 @@ tu_get_external_image_format_properties(
 
    assert(handleType !=
           VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID);
+   if (!physical_device->vk.supported_extensions.KHR_external_memory_fd &&
+       (handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT ||
+        handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT))
+      return VK_ERROR_FORMAT_NOT_SUPPORTED;
    switch (handleType) {
    case VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT:
    case VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT:
@@ -774,6 +778,8 @@ tu_get_external_image_format_properties(
       }
       break;
    case VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT:
+      if (DETECT_OS_WINDOWS && !physical_device->vk.supported_extensions.EXT_external_memory_host)
+         return VK_ERROR_FORMAT_NOT_SUPPORTED;
       flags = VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT;
       compat_flags = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
       break;

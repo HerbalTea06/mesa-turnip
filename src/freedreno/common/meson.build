@@ -36,11 +36,12 @@ libfreedreno_common = static_library(
   include_directories : [inc_freedreno, inc_include, inc_src],
   c_args : [no_override_init_args, soong_compat_c_args],
   build_by_default : false,
-  dependencies: [idep_mesautil],
+  dependencies: [idep_mesautil, dep_zlib],
   gnu_symbol_visibility : 'hidden',
 )
 
 idep_libfreedreno_common = declare_dependency(
   link_with: [libfreedreno_common],
+  dependencies : dep_zlib,
   include_directories : [inc_freedreno, inc_include, inc_src],
 )

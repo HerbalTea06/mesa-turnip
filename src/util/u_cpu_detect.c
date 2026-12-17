@@ -376,7 +376,7 @@ sse2_has_daz(void)
    alignas(16) struct area_t fxarea;
 
    fxarea.mxcsr_mask = 0;
-#if DETECT_CC_GCC
+#if DETECT_CC_GCC || defined(__clang__)
    __asm __volatile ("fxsave %0" : "+m" (fxarea));
 #elif DETECT_CC_MSVC || DETECT_CC_ICL
    _fxsave(&fxarea);

@@ -13,6 +13,7 @@
 #include "tu_common.h"
 #include "perfcntrs/freedreno_perfcntr.h"
 
+#include "util/cnd_monotonic.h"
 #include "util/rwlock.h"
 #include "util/u_vector.h"
 #include "util/vma.h"
@@ -95,6 +96,9 @@ struct tu_physical_device
    struct wsi_device wsi_device;
 
    char fd_path[20];
+#ifdef TU_HAS_WDDM
+   uint64_t wddm_luid;
+#endif
    int local_fd;
    bool has_local;
    int64_t local_major;
@@ -140,7 +144,6 @@ struct tu_physical_device
     * Only set to positive index when overwriting device-local, uncached memory
     */
    int32_t preferred_uncached_as_cached_index;
-   uintptr_t level1_dcache_size;
 
    struct fdl_ubwc_config ubwc_config;
 
@@ -313,6 +316,10 @@ struct tu_device
 
    struct tu_physical_device *physical_device;
    uint32_t device_idx;
+#ifdef TU_HAS_WDDM
+   struct tu_wddm_backend *wddm;
+   bool wddm_disable_extra_threads;
+#endif
    int fd;
 
    struct ir3_compiler *compiler;
@@ -448,8 +455,8 @@ struct tu_device
 
    /* Condition variable for timeline semaphore to notify waiters when a
     * new submit is executed. */
-   pthread_cond_t timeline_cond;
-   pthread_mutex_t submit_mutex;
+   struct u_cnd_monotonic timeline_cond;
+   mtx_t submit_mutex;
 
    struct fd_perfcntr_state *perfcntrs;
 

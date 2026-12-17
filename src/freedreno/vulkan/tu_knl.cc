@@ -16,7 +16,9 @@
 #include <sys/sysmacros.h>
 #endif
 
+#ifndef _WIN32
 #include <sys/mman.h>
+#endif
 
 #include "util/cache_ops.h"
 #include "util/libdrm.h"
@@ -151,6 +153,7 @@ tu_bo_unmap(struct tu_device *dev, struct tu_bo *bo, bool reserve)
    if (!bo->map || bo->never_unmap)
       return VK_SUCCESS;
 
+#ifndef _WIN32
    TU_RMV(bo_unmap, dev, bo);
 
    if (reserve) {
@@ -164,8 +167,10 @@ tu_bo_unmap(struct tu_device *dev, struct tu_bo *bo, bool reserve)
    }
 
    bo->map = NULL;
-
    return VK_SUCCESS;
+#else
+   return vk_error(dev, VK_ERROR_MEMORY_MAP_FAILED);
+#endif
 }
 
 void
@@ -338,7 +343,9 @@ tu_queue_submit(struct tu_queue *queue, void *submit,
 VkResult
 tu_enumerate_devices(struct vk_instance *vk_instance)
 {
-#ifdef TU_HAS_KGSL
+#ifdef TU_HAS_WDDM
+   return tu_knl_wddm_enumerate(container_of(vk_instance, struct tu_instance, vk));
+#elif defined(TU_HAS_KGSL)
    struct tu_instance *instance =
       container_of(vk_instance, struct tu_instance, vk);
 
@@ -369,6 +376,7 @@ tu_enumerate_devices(struct vk_instance *vk_instance)
 #endif
 }
 
+#if defined(TU_HAS_MSM) || defined(TU_HAS_VIRTIO)
 /**
  * Enumeration entrypoint for drm devices
  */
@@ -493,3 +501,4 @@ out:
 
    return result;
 }
+#endif

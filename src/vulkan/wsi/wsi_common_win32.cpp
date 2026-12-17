@@ -70,16 +70,9 @@ enum wsi_win32_image_state {
 struct wsi_win32_image {
    struct wsi_image base;
    enum wsi_win32_image_state state;
-   struct wsi_win32_swapchain *chain;
    struct {
       ID3D12Resource *swapchain_res;
    } dxgi;
-   struct {
-      HDC dc;
-      HBITMAP bmp;
-      int bmp_row_pitch;
-      void *ppvBits;
-   } sw;
 };
 
 struct wsi_win32_surface {
@@ -107,8 +100,6 @@ struct wsi_win32_swapchain {
    uint64_t                     flip_sequence;
    VkResult                     status;
    VkExtent2D                 extent;
-   HWND wnd;
-   HDC chain_dc;
    struct wsi_win32_image     images[0];
 };
 
@@ -211,10 +202,10 @@ wsi_win32_surface_get_capabilities(VkIcdSurfaceBase *surf,
    caps->surfaceCapabilities.currentTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
    caps->surfaceCapabilities.maxImageArrayLayers = 1;
 
-   caps->surfaceCapabilities.supportedCompositeAlpha =
-      VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR |
-      VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR |
-      VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR;
+   caps->surfaceCapabilities.supportedCompositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+   if (!wsi_device->sw && wsi_device->win32.get_d3d12_command_queue)
+      caps->surfaceCapabilities.supportedCompositeAlpha |=
+         VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR | VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR;
 
    VkImageUsageFlags image_usage = wsi_caps_get_image_usage();
 
@@ -581,76 +572,18 @@ wsi_dxgi_configure_image(const struct wsi_swapchain *chain,
 }
 
 static VkResult
-wsi_win32_image_init(VkDevice device_h,
-                     struct wsi_win32_swapchain *chain,
-                     const VkSwapchainCreateInfoKHR *create_info,
-                     const VkAllocationCallbacks *allocator,
-                     struct wsi_win32_image *image)
-{
-   VkResult result = wsi_create_image(&chain->base, &chain->base.image_info,
-                                      &image->base);
-   if (result != VK_SUCCESS)
-      return result;
-
-   VkIcdSurfaceWin32 *win32_surface = (VkIcdSurfaceWin32 *)create_info->surface;
-   chain->wnd = win32_surface->hwnd;
-   image->chain = chain;
-
-   if (chain->dxgi)
-      return VK_SUCCESS;
-
-   chain->chain_dc = GetDC(chain->wnd);
-   image->sw.dc = CreateCompatibleDC(chain->chain_dc);
-   HBITMAP bmp = NULL;
-
-   BITMAPINFO info = { 0 };
-   info.bmiHeader.biSize = sizeof(BITMAPINFO);
-   info.bmiHeader.biWidth = create_info->imageExtent.width;
-   info.bmiHeader.biHeight = -create_info->imageExtent.height;
-   info.bmiHeader.biPlanes = 1;
-   info.bmiHeader.biBitCount = 32;
-   info.bmiHeader.biCompression = BI_RGB;
-
-   bmp = CreateDIBSection(image->sw.dc, &info, DIB_RGB_COLORS, &image->sw.ppvBits, NULL, 0);
-   assert(bmp && image->sw.ppvBits);
-
-   SelectObject(image->sw.dc, bmp);
-
-   BITMAP header;
-   int status = GetObject(bmp, sizeof(BITMAP), &header);
-   (void)status;
-   image->sw.bmp_row_pitch = header.bmWidthBytes;
-   image->sw.bmp = bmp;
-
-   return VK_SUCCESS;
-}
-
-static void
-wsi_win32_image_finish(struct wsi_win32_swapchain *chain,
-                       const VkAllocationCallbacks *allocator,
-                       struct wsi_win32_image *image)
-{
-   if (image->dxgi.swapchain_res)
-      image->dxgi.swapchain_res->Release();
-
-   if (image->sw.dc)
-      DeleteDC(image->sw.dc);
-   if(image->sw.bmp)
-      DeleteObject(image->sw.bmp);
-   wsi_destroy_image(&chain->base, &image->base);
-}
-
-static VkResult
 wsi_win32_swapchain_destroy(struct wsi_swapchain *drv_chain,
                             const VkAllocationCallbacks *allocator)
 {
    struct wsi_win32_swapchain *chain =
       (struct wsi_win32_swapchain *) drv_chain;
 
-   for (uint32_t i = 0; i < chain->base.image_count; i++)
-      wsi_win32_image_finish(chain, allocator, &chain->images[i]);
-
-   DeleteDC(chain->chain_dc);
+   for (uint32_t i = 0; i < chain->base.image_count; i++) {
+      struct wsi_win32_image *image = &chain->images[i];
+      if (image->dxgi.swapchain_res)
+         image->dxgi.swapchain_res->Release();
+      wsi_destroy_image(&chain->base, &image->base);
+   }
 
    if (chain->surface->current_swapchain == chain)
       chain->surface->current_swapchain = NULL;
@@ -677,9 +610,9 @@ wsi_win32_get_wsi_image(struct wsi_swapchain *drv_chain,
    return &chain->images[image_index].base;
 }
 
-static void
+static VkResult
 wsi_win32_set_image_idle(struct wsi_win32_swapchain *chain,
-                         struct wsi_win32_image *image)
+                         struct wsi_win32_image *image, VkResult result)
 {
    if (!chain->dxgi)
       mtx_lock(&chain->acquire_mutex);
@@ -687,9 +620,13 @@ wsi_win32_set_image_idle(struct wsi_win32_swapchain *chain,
    image->state = WSI_IMAGE_IDLE;
 
    if (!chain->dxgi) {
+      if (chain->status == VK_SUCCESS)
+         chain->status = result;
+      result = chain->status;
       u_cnd_monotonic_broadcast(&chain->acquire_cond);
       mtx_unlock(&chain->acquire_mutex);
    }
+   return result;
 }
 
 static VkResult
@@ -699,14 +636,12 @@ wsi_win32_release_images(struct wsi_swapchain *drv_chain,
    struct wsi_win32_swapchain *chain =
       (struct wsi_win32_swapchain *)drv_chain;
 
-   if (chain->status == VK_ERROR_SURFACE_LOST_KHR)
-      return chain->status;
-
    for (uint32_t i = 0; i < count; i++) {
       uint32_t index = indices[i];
       assert(index < chain->base.image_count);
       assert(chain->images[index].state == WSI_IMAGE_DRAWING);
-      wsi_win32_set_image_idle(chain, &chain->images[index]);
+      if (wsi_win32_set_image_idle(chain, &chain->images[index], VK_SUCCESS) == VK_ERROR_SURFACE_LOST_KHR)
+         return VK_ERROR_SURFACE_LOST_KHR;
    }
 
    return VK_SUCCESS;
@@ -731,6 +666,8 @@ wsi_win32_acquire_idle_cpu_image_locked(struct wsi_win32_swapchain *chain,
                                         const VkAcquireNextImageInfoKHR *info,
                                         uint32_t *out_image_index)
 {
+   if (chain->status != VK_SUCCESS)
+      return chain->status;
    if (wsi_win32_find_idle_image(chain, out_image_index))
       return VK_SUCCESS;
 
@@ -743,6 +680,8 @@ wsi_win32_acquire_idle_cpu_image_locked(struct wsi_win32_swapchain *chain,
    do {
       int ret = u_cnd_monotonic_timedwait(
          &chain->acquire_cond, &chain->acquire_mutex, &abs_timespec);
+      if (chain->status != VK_SUCCESS)
+         return chain->status;
       if (ret == thrd_timedout)
          return VK_TIMEOUT;
       else if (ret != thrd_success)
@@ -771,10 +710,6 @@ wsi_win32_acquire_next_image(struct wsi_swapchain *drv_chain,
 {
    struct wsi_win32_swapchain *chain =
       (struct wsi_win32_swapchain *)drv_chain;
-
-   /* Bail early if the swapchain is broken */
-   if (chain->status != VK_SUCCESS)
-      return chain->status;
 
    /* acquire timeout has to be explicitly handled for sw wsi */
    if (!chain->dxgi)
@@ -840,9 +775,46 @@ wsi_win32_queue_present_dxgi(struct wsi_win32_swapchain *chain,
       chain->surface->current_swapchain = chain;
    }
 
-   /* Mark the other image idle */
-   chain->status = VK_SUCCESS;
    return VK_SUCCESS;
+}
+
+static VkResult
+wsi_win32_queue_present_gdi(struct wsi_win32_swapchain *chain,
+                            const struct wsi_image *image)
+{
+   HWND hwnd = chain->surface->base.hwnd;
+   RECT rect;
+   if (!GetClientRect(hwnd, &rect))
+      return VK_ERROR_SURFACE_LOST_KHR;
+   if ((uint32_t)(rect.right - rect.left) != chain->extent.width ||
+       (uint32_t)(rect.bottom - rect.top) != chain->extent.height)
+      return VK_ERROR_OUT_OF_DATE_KHR;
+
+   HDC dc = GetDC(hwnd);
+   if (!dc)
+      return VK_ERROR_SURFACE_LOST_KHR;
+
+   struct {
+      BITMAPINFOHEADER header;
+      DWORD masks[3];
+   } dib = {};
+   dib.header.biSize = sizeof(dib.header);
+   dib.header.biWidth = image->row_pitches[0] / 4;
+   dib.header.biHeight = -(LONG)chain->extent.height;
+   dib.header.biPlanes = 1;
+   dib.header.biBitCount = 32;
+   dib.header.biCompression = BI_BITFIELDS;
+   bool rgba = chain->base.image_info.create.format == VK_FORMAT_R8G8B8A8_UNORM;
+   dib.masks[0] = rgba ? 0x000000ff : 0x00ff0000;
+   dib.masks[1] = 0x0000ff00;
+   dib.masks[2] = rgba ? 0x00ff0000 : 0x000000ff;
+   int lines = StretchDIBits(dc, 0, 0, chain->extent.width, chain->extent.height,
+                             0, 0, chain->extent.width, chain->extent.height,
+                             image->cpu_map, (const BITMAPINFO *)&dib,
+                             DIB_RGB_COLORS, SRCCOPY);
+   bool failed = lines == (int)GDI_ERROR || (!lines && GetClipBox(dc, &rect) != NULLREGION);
+   ReleaseDC(hwnd, dc);
+   return failed ? VK_ERROR_SURFACE_LOST_KHR : VK_SUCCESS;
 }
 
 static VkResult
@@ -860,20 +832,8 @@ wsi_win32_queue_present(struct wsi_swapchain *drv_chain,
    if (chain->dxgi)
       return wsi_win32_queue_present_dxgi(chain, image, damage);
 
-   char *ptr = (char *)image->base.cpu_map;
-   char *dptr = (char *)image->sw.ppvBits;
-
-   for (unsigned h = 0; h < chain->extent.height; h++) {
-      memcpy(dptr, ptr, chain->extent.width * 4);
-      dptr += image->sw.bmp_row_pitch;
-      ptr += image->base.row_pitches[0];
-   }
-   if (!StretchBlt(chain->chain_dc, 0, 0, chain->extent.width, chain->extent.height, image->sw.dc, 0, 0, chain->extent.width, chain->extent.height, SRCCOPY))
-      chain->status = VK_ERROR_MEMORY_MAP_FAILED;
-
-   wsi_win32_set_image_idle(chain, image);
-
-   return chain->status;
+   VkResult result = wsi_win32_queue_present_gdi(chain, &image->base);
+   return wsi_win32_set_image_idle(chain, image, result);
 }
 
 static VkResult
@@ -1035,9 +995,8 @@ wsi_win32_surface_create_swapchain(
    }
 
    for (uint32_t image = 0; image < num_images; image++) {
-      result = wsi_win32_image_init(device, chain,
-                                    create_info, allocator,
-                                    &chain->images[image]);
+      result = wsi_create_image(&chain->base, &chain->base.image_info,
+                                &chain->images[image].base);
       if (result != VK_SUCCESS)
          goto fail;
 

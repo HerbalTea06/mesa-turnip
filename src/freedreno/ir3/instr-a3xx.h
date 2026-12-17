@@ -14,8 +14,15 @@
 #include <stdio.h>
 
 /* clang-format off */
+#ifdef __cplusplus
+extern "C"
+#endif
+#ifndef _WIN32
+__attribute__((weak))
+#endif
+__attribute__((__noreturn__))
 void ir3_assert_handler(const char *expr, const char *file, int line,
-                        const char *func) __attribute__((weak)) __attribute__((__noreturn__));
+                        const char *func);
 /* clang-format on */
 
 /* A wrapper for assert() that allows overriding handling of a failed

@@ -576,7 +576,7 @@ VKAPI_ATTR void VKAPI_CALL vk_entrypoint_stub(void)
 static const void *get_function_target(const void *func)
 {
    const uint8_t *address = func;
-#ifdef _M_X64
+#if defined(_M_X64) && !defined(_M_ARM64EC)
    /* Incremental linking may indirect through relative jump */
    if (*address == 0xE9)
    {
@@ -593,7 +593,8 @@ static const void *get_function_target(const void *func)
 
 static bool vk_function_is_stub(PFN_vkVoidFunction func)
 {
-   return (func == vk_entrypoint_stub) || (get_function_target(func) == get_function_target(vk_entrypoint_stub));
+   return !func || func == vk_entrypoint_stub ||
+          get_function_target(func) == get_function_target(vk_entrypoint_stub);
 }
 #endif
 
@@ -610,7 +611,6 @@ void vk_${type}_dispatch_table_from_entrypoints(
         memset(dispatch_table, 0, sizeof(*dispatch_table));
         for (unsigned i = 0; i < ARRAY_SIZE(${type}_compaction_table); i++) {
 #ifdef _MSC_VER
-            assert(entry[i] != NULL);
             if (vk_function_is_stub(entry[i]))
 #else
             if (entry[i] == NULL)
@@ -624,7 +624,6 @@ void vk_${type}_dispatch_table_from_entrypoints(
         for (unsigned i = 0; i < ARRAY_SIZE(${type}_compaction_table); i++) {
             unsigned disp_index = ${type}_compaction_table[i];
 #ifdef _MSC_VER
-            assert(entry[i] != NULL);
             if (disp[disp_index] == NULL && !vk_function_is_stub(entry[i]))
 #else
             if (disp[disp_index] == NULL)
