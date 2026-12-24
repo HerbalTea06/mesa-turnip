@@ -51,8 +51,6 @@ struct gl_builtin_uniform_desc;
 
 #ifdef __cplusplus
 
-using float16_t = mesa::float16_t;
-
 /**
  * \defgroup IR Intermediate representation nodes
  *
@@ -2229,7 +2227,7 @@ public:
    ir_constant(uint16_t u16, unsigned vector_elements=1);
    ir_constant(unsigned int u, unsigned vector_elements=1);
    ir_constant(int i, unsigned vector_elements=1);
-   ir_constant(float16_t f16, unsigned vector_elements=1);
+   ir_constant(mesa::float16_t f16, unsigned vector_elements=1);
    ir_constant(float f, unsigned vector_elements=1);
    ir_constant(double d, unsigned vector_elements=1);
    ir_constant(uint64_t u64, unsigned vector_elements=1);
