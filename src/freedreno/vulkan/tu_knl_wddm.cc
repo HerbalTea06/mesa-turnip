@@ -176,7 +176,8 @@ bo_init(tu_device *dev, vk_object_base *base, tu_bo **out, uint64_t size, uint64
    if (!bo)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
    VkResult result = tu_wddm_bo_create(dev->wddm->device, size, &bo->storage,
-                                       flags & TU_BO_ALLOC_GPU_READ_ONLY);
+                                       flags & TU_BO_ALLOC_GPU_READ_ONLY,
+                                       (flags & TU_BO_ALLOC_CPU_CACHED) != 0);
    if (result != VK_SUCCESS)
       return result;
    bo->base.size = bo->storage.size;
