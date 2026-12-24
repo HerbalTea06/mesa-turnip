@@ -67,7 +67,77 @@ bool zink_tracing = false;
 
 #if DETECT_OS_WINDOWS
 #include <io.h>
+#include <wchar.h>
+#include <windows.h>
 #define VK_LIBNAME "vulkan-1.dll"
+
+typedef VkResult (VKAPI_PTR *PFN_zink_icdNegotiateLoaderICDInterfaceVersion)(uint32_t *pVersion);
+
+static bool
+zink_load_sibling_icd_win32(struct zink_screen *screen)
+{
+   static const WCHAR *const icd_names[] = {
+#if defined(_M_IX86) || defined(__i386__)
+      L"vulkan_freedreno_x86.dll",
+#endif
+      L"vulkan_freedreno.dll",
+   };
+   HMODULE self = NULL;
+   WCHAR path[MAX_PATH];
+   WCHAR *slash;
+   DWORD len;
+
+   if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                           GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           (LPCWSTR)&zink_load_sibling_icd_win32, &self))
+      return false;
+
+   len = GetModuleFileNameW(self, path, ARRAY_SIZE(path));
+   if (!len || len >= ARRAY_SIZE(path))
+      return false;
+
+   slash = wcsrchr(path, L'\\');
+   if (!slash)
+      return false;
+
+   for (unsigned i = 0; i < ARRAY_SIZE(icd_names); i++) {
+      size_t name_len = wcslen(icd_names[i]) + 1;
+      size_t avail = ARRAY_SIZE(path) - (size_t)(slash + 1 - path);
+      if (name_len > avail)
+         continue;
+
+      memcpy(slash + 1, icd_names[i], name_len * sizeof(WCHAR));
+      HMODULE mod = LoadLibraryExW(path, NULL,
+                                   LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR |
+                                   LOAD_LIBRARY_SEARCH_SYSTEM32);
+      if (!mod)
+         continue;
+
+      PFN_zink_icdNegotiateLoaderICDInterfaceVersion negotiate =
+         (PFN_zink_icdNegotiateLoaderICDInterfaceVersion)GetProcAddress(
+            mod, "vk_icdNegotiateLoaderICDInterfaceVersion");
+      PFN_vkGetInstanceProcAddr gipa =
+         (PFN_vkGetInstanceProcAddr)GetProcAddress(mod, "vk_icdGetInstanceProcAddr");
+      if (!negotiate || !gipa) {
+         FreeLibrary(mod);
+         continue;
+      }
+
+      uint32_t version = 5;
+      if (negotiate(&version) != VK_SUCCESS || version < 4) {
+         FreeLibrary(mod);
+         continue;
+      }
+
+      screen->loader_lib = (struct util_dl_library *)mod;
+      screen->vk_GetInstanceProcAddr = gipa;
+      screen->vk_GetDeviceProcAddr =
+         (PFN_vkGetDeviceProcAddr)gipa(VK_NULL_HANDLE, "vkGetDeviceProcAddr");
+      return true;
+   }
+
+   return false;
+}
 #else
 #include <unistd.h>
 #if DETECT_OS_APPLE
@@ -3514,20 +3584,29 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
    u_trace_state_init();
 
    screen->loader_lib = util_dl_open(VK_LIBNAME);
-   if (!screen->loader_lib) {
+   if (screen->loader_lib) {
+      screen->vk_GetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)util_dl_get_proc_address(screen->loader_lib, "vkGetInstanceProcAddr");
+      screen->vk_GetDeviceProcAddr = (PFN_vkGetDeviceProcAddr)util_dl_get_proc_address(screen->loader_lib, "vkGetDeviceProcAddr");
+      if (!screen->vk_GetInstanceProcAddr ||
+          !screen->vk_GetDeviceProcAddr) {
+         if (!screen->driver_name_is_inferred)
+            mesa_loge("ZINK: failed to get proc address");
+         goto fail;
+      }
+   }
+#if DETECT_OS_WINDOWS
+   else if (!zink_load_sibling_icd_win32(screen)) {
+      if (!screen->driver_name_is_inferred)
+         mesa_loge("ZINK: failed to load "VK_LIBNAME" or sibling Vulkan ICD");
+      goto fail;
+   }
+#else
+   else {
       if (!screen->driver_name_is_inferred)
          mesa_loge("ZINK: failed to load "VK_LIBNAME);
       goto fail;
    }
-
-   screen->vk_GetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)util_dl_get_proc_address(screen->loader_lib, "vkGetInstanceProcAddr");
-   screen->vk_GetDeviceProcAddr = (PFN_vkGetDeviceProcAddr)util_dl_get_proc_address(screen->loader_lib, "vkGetDeviceProcAddr");
-   if (!screen->vk_GetInstanceProcAddr ||
-       !screen->vk_GetDeviceProcAddr) {
-      if (!screen->driver_name_is_inferred)
-         mesa_loge("ZINK: failed to get proc address");
-      goto fail;
-   }
+#endif
 
    if (config) {
       driParseConfigFiles(config->options, config->options_info,
@@ -3554,6 +3633,16 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
    screen->instance = instance;
    screen->instance_info = &instance_info;
    simple_mtx_unlock(&instance_lock);
+
+   if (!screen->vk_GetDeviceProcAddr) {
+      screen->vk_GetDeviceProcAddr =
+         (PFN_vkGetDeviceProcAddr)screen->vk_GetInstanceProcAddr(screen->instance, "vkGetDeviceProcAddr");
+      if (!screen->vk_GetDeviceProcAddr) {
+         if (!screen->driver_name_is_inferred)
+            mesa_loge("ZINK: failed to resolve vkGetDeviceProcAddr");
+         goto fail;
+      }
+   }
 
    if (zink_debug & ZINK_DEBUG_VALIDATION) {
       if (!screen->instance_info->have_layer_KHRONOS_validation &&

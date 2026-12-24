@@ -99,7 +99,18 @@ wgl_screen_create_by_name(HDC hDC, const char* driver, struct sw_winsys *winsys)
 #endif
 #ifdef GALLIUM_ZINK
    if (strcmp(driver, "zink") == 0) {
-      screen = zink_create_screen(winsys, NULL);
+#if WINVER >= 0xA00
+      if (stw_dev && stw_dev->callbacks.pfnGetAdapterLuid) {
+         LUID luid = { 0 };
+         uint64_t adapter_luid = 0;
+         stw_dev->callbacks.pfnGetAdapterLuid(hDC, &luid);
+         memcpy(&adapter_luid, &luid, sizeof(adapter_luid));
+         if (adapter_luid != 0)
+            screen = zink_win32_create_screen(adapter_luid);
+      }
+#endif
+      if (!screen)
+         screen = zink_create_screen(winsys, NULL);
       if (screen)
          use_zink = true;
    }
