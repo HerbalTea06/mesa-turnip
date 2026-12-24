@@ -41,6 +41,7 @@ struct tu_wddm_device {
    uint64_t active_serial = 0;
    D3DKMT_HANDLE *active_allocations = nullptr;
    uint64_t minimum_address;
+   bool cached_bos = false;
    std::atomic<bool> lost{false};
 
    ~tu_wddm_device()
@@ -173,6 +174,21 @@ wddm_query(LUID luid, tu_wddm_device *device, tu_wddm_adapter *adapter)
    adapter->gmem_size = caps.gmem_size;
    adapter->highest_bank_bit = bank_bit;
    adapter->max_bos = QCDX_MAX_SUBMIT_BOS;
+
+   drm_msm_gem_new probe = {};
+   probe.size = 4096;
+   probe.flags = MSM_BO_CACHED;
+   if (wddm_escape(*device, DRM_COMMAND_BASE + DRM_MSM_GEM_NEW, &probe) == 0 && probe.handle) {
+      drm_msm_gem_info info_req = {};
+      info_req.handle = probe.handle;
+      info_req.info = MSM_INFO_GET_FLAGS;
+      if (wddm_escape(*device, DRM_COMMAND_BASE + DRM_MSM_GEM_INFO, &info_req) == 0 &&
+          (info_req.value & MSM_BO_CACHE_MASK) == MSM_BO_CACHED)
+         device->cached_bos = adapter->cached_bos = true;
+      drm_gem_close close_req = {};
+      close_req.handle = probe.handle;
+      wddm_escape(*device, QCDX_NR_GEM_CLOSE, &close_req);
+   }
    return VK_SUCCESS;
 }
 
@@ -435,7 +451,7 @@ wddm_bind_bo(tu_wddm_device *device, tu_wddm_bo *bo, bool gpu_read_only)
 }
 
 VkResult
-tu_wddm_bo_create(tu_wddm_device *device, uint64_t size, tu_wddm_bo *out, bool gpu_read_only)
+tu_wddm_bo_create(tu_wddm_device *device, uint64_t size, tu_wddm_bo *out, bool gpu_read_only, bool cpu_cached)
 {
    *out = {};
    if (device->lost)
@@ -445,7 +461,8 @@ tu_wddm_bo_create(tu_wddm_device *device, uint64_t size, tu_wddm_bo *out, bool g
 
    drm_msm_gem_new request = {};
    request.size = (size + 4095) & ~UINT64_C(4095);
-   request.flags = MSM_BO_WC | (gpu_read_only ? MSM_BO_GPU_READONLY : 0);
+   request.flags = ((cpu_cached && device->cached_bos) ? MSM_BO_CACHED : MSM_BO_WC) |
+                   (gpu_read_only ? MSM_BO_GPU_READONLY : 0);
    if (wddm_escape(*device, DRM_COMMAND_BASE + DRM_MSM_GEM_NEW, &request) != 0)
       return device->lost ? VK_ERROR_DEVICE_LOST : VK_ERROR_OUT_OF_DEVICE_MEMORY;
 

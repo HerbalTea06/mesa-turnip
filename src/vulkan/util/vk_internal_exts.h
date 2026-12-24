@@ -61,6 +61,12 @@ struct wsi_memory_allocate_info {
      * GL driver in the X server).
      */
     bool dma_buf_sync_file;
+
+    /**
+     * If set, the caller reads this WSI buffer from the CPU after waiting on
+     * the queue fence, so drivers may back it with fence-synced cached memory.
+     */
+    bool cpu_cached;
 };
 
 /* To be chained into VkSurfaceCapabilities2KHR */

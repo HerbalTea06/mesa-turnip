@@ -3801,6 +3801,8 @@ tu_AllocateMemory(VkDevice _device,
          vk_find_struct_const(pAllocateInfo->pNext, WSI_MEMORY_ALLOCATE_INFO_MESA);
       if (wsi_info && wsi_info->implicit_sync)
          alloc_flags |= TU_BO_ALLOC_IMPLICIT_SYNC;
+      if (wsi_info && wsi_info->cpu_cached)
+         alloc_flags |= TU_BO_ALLOC_CPU_CACHED;
 
       char name[64] = "vkAlloc()";
       if (device->bo_sizes)

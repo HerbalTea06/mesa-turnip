@@ -15,6 +15,7 @@ struct tu_wddm_adapter {
    uint32_t highest_bank_bit;
    uint32_t compute_node;
    uint32_t max_bos;
+   bool cached_bos;
 };
 
 enum { TU_WDDM_MAX_IBS = 512, TU_WDDM_MAX_BO_SIZE = 256 * 1024 * 1024 };
@@ -47,7 +48,7 @@ VkResult tu_wddm_device_check_status(tu_wddm_device *device);
 VkResult tu_wddm_context_create(tu_wddm_device *device, bool compute = false);
 void tu_wddm_device_destroy(tu_wddm_device *device);
 VkResult tu_wddm_bo_create(tu_wddm_device *device, uint64_t size, tu_wddm_bo *bo,
-                           bool gpu_read_only = false);
+                           bool gpu_read_only = false, bool cpu_cached = false);
 VkResult tu_wddm_bo_destroy(tu_wddm_device *device, tu_wddm_bo *bo);
 VkResult tu_wddm_retire(tu_wddm_device *device);
 VkResult tu_wddm_submit(tu_wddm_device *device, const tu_wddm_submit_bo *bos,
