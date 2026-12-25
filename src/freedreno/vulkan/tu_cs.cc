@@ -361,6 +361,7 @@ tu_cs_begin_sub_stream_aligned(struct tu_cs *cs, uint32_t count,
    if (result != VK_SUCCESS) {
       /* Freshly declared, nothing owned yet so safe to zero. */
       memset(sub_cs, 0, sizeof(*sub_cs));
+      sub_cs->device = cs->device;
       tu_cs_fail(sub_cs, result);
       return result;
    }
