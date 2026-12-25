@@ -3534,8 +3534,14 @@ wsi_create_cpu_linear_image_mem(const struct wsi_swapchain *chain,
                                   }, &layout);
    assert(layout.offset == 0);
 
+   const struct wsi_memory_allocate_info memory_wsi_info = {
+      .sType = VK_STRUCTURE_TYPE_WSI_MEMORY_ALLOCATE_INFO_MESA,
+      .pNext = NULL,
+      .cpu_cached = true,
+   };
    const VkMemoryDedicatedAllocateInfo memory_dedicated_info = {
       .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+      .pNext = &memory_wsi_info,
       .image = image->image,
       .buffer = VK_NULL_HANDLE,
    };
