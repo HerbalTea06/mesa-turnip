@@ -43,6 +43,7 @@ struct tu_wddm_device {
    D3DKMT_HANDLE *active_allocations = nullptr;
    uint64_t minimum_address;
    bool cached_bos = false;
+   bool userptr_bos = false;
    std::atomic<bool> lost{false};
 
    ~tu_wddm_device()
@@ -175,6 +176,9 @@ wddm_query(LUID luid, tu_wddm_device *device, tu_wddm_adapter *adapter)
    adapter->gmem_size = caps.gmem_size;
    adapter->highest_bank_bit = bank_bit;
    adapter->max_bos = QCDX_MAX_SUBMIT_BOS;
+#ifdef QCDX_CAP_GEM_USERPTR
+   device->userptr_bos = adapter->userptr_bos = (caps.features & QCDX_CAP_GEM_USERPTR) != 0;
+#endif
 
    drm_msm_gem_new probe = {};
    probe.size = 4096;
@@ -338,6 +342,14 @@ tu_wddm_bo_destroy(tu_wddm_device *device, tu_wddm_bo *bo)
 {
    tu_wddm_bo owned = *bo;
    *bo = {};
+   struct user_memory_guard {
+      void *ptr;
+      ~user_memory_guard()
+      {
+         if (ptr)
+            VirtualFree(ptr, 0, MEM_RELEASE);
+      }
+   } user_mem{owned.user_memory ? owned.map : nullptr};
    if (device->lost)
       return VK_ERROR_DEVICE_LOST;
 
@@ -377,7 +389,7 @@ tu_wddm_bo_destroy(tu_wddm_device *device, tu_wddm_bo *bo)
          return wddm_lose_device(device);
    }
 
-   if (owned.map) {
+   if (!owned.user_memory && owned.map) {
       qcdx_mmap mapping = {};
       mapping.addr = reinterpret_cast<uintptr_t>(owned.map);
       if (wddm_escape(*device, QCDX_NR_MUNMAP, &mapping) != 0)
@@ -396,17 +408,19 @@ tu_wddm_bo_destroy(tu_wddm_device *device, tu_wddm_bo *bo)
 static VkResult
 wddm_bind_bo(tu_wddm_device *device, tu_wddm_bo *bo, bool gpu_read_only)
 {
-   qcdx_mmap mapping = {};
-   mapping.offset = uint64_t(bo->handle) << 12;
-   mapping.size = bo->size;
-   if (wddm_escape(*device, QCDX_NR_MMAP, &mapping) != 0 || !mapping.addr)
-      return VK_ERROR_MEMORY_MAP_FAILED;
-   if (mapping.addr > UINTPTR_MAX || bo->size - 1 > UINTPTR_MAX - mapping.addr) {
-      if (wddm_escape(*device, QCDX_NR_MUNMAP, &mapping) != 0)
-         return wddm_lose_device(device);
-      return VK_ERROR_MEMORY_MAP_FAILED;
+   if (!bo->user_memory) {
+      qcdx_mmap mapping = {};
+      mapping.offset = uint64_t(bo->handle) << 12;
+      mapping.size = bo->size;
+      if (wddm_escape(*device, QCDX_NR_MMAP, &mapping) != 0 || !mapping.addr)
+         return VK_ERROR_MEMORY_MAP_FAILED;
+      if (mapping.addr > UINTPTR_MAX || bo->size - 1 > UINTPTR_MAX - mapping.addr) {
+         if (wddm_escape(*device, QCDX_NR_MUNMAP, &mapping) != 0)
+            return wddm_lose_device(device);
+         return VK_ERROR_MEMORY_MAP_FAILED;
+      }
+      bo->map = reinterpret_cast<void *>(uintptr_t(mapping.addr));
    }
-   bo->map = reinterpret_cast<void *>(uintptr_t(mapping.addr));
 
    qcdx_alloc desc = {};
    desc.magic = QCDX_ALLOC_MAGIC;
@@ -463,16 +477,40 @@ tu_wddm_bo_create(tu_wddm_device *device, uint64_t size, tu_wddm_bo *out, bool g
    if (!size || size > TU_WDDM_MAX_BO_SIZE)
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 
-   drm_msm_gem_new request = {};
-   request.size = (size + 4095) & ~UINT64_C(4095);
-   request.flags = ((cpu_cached && device->cached_bos) ? MSM_BO_CACHED : MSM_BO_WC) |
-                   (gpu_read_only ? MSM_BO_GPU_READONLY : 0);
-   if (wddm_escape(*device, DRM_COMMAND_BASE + DRM_MSM_GEM_NEW, &request) != 0)
-      return device->lost ? VK_ERROR_DEVICE_LOST : VK_ERROR_OUT_OF_DEVICE_MEMORY;
-
+   uint64_t aligned_size = (size + 4095) & ~UINT64_C(4095);
+   bool cached = cpu_cached && device->cached_bos;
+   uint32_t flags = (cached ? MSM_BO_CACHED : MSM_BO_WC) |
+                    (gpu_read_only ? MSM_BO_GPU_READONLY : 0);
    tu_wddm_bo bo = {};
-   bo.handle = request.handle;
-   bo.size = request.size;
+#ifdef QCDX_CAP_GEM_USERPTR
+   if (device->userptr_bos) {
+      DWORD prot = cached ? PAGE_READWRITE : (PAGE_READWRITE | PAGE_WRITECOMBINE);
+      void *map = VirtualAlloc(nullptr, size_t(aligned_size), MEM_RESERVE | MEM_COMMIT, prot);
+      if (!map)
+         return VK_ERROR_OUT_OF_HOST_MEMORY;
+      qcdx_gem_userptr request = {};
+      request.addr = reinterpret_cast<uintptr_t>(map);
+      request.size = aligned_size;
+      request.flags = flags;
+      if (wddm_escape(*device, QCDX_NR_GEM_USERPTR, &request) != 0) {
+         VirtualFree(map, 0, MEM_RELEASE);
+         return device->lost ? VK_ERROR_DEVICE_LOST : VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      }
+      bo.handle = request.handle;
+      bo.size = uint32_t(aligned_size);
+      bo.map = map;
+      bo.user_memory = true;
+   } else
+#endif
+   {
+      drm_msm_gem_new request = {};
+      request.size = aligned_size;
+      request.flags = flags;
+      if (wddm_escape(*device, DRM_COMMAND_BASE + DRM_MSM_GEM_NEW, &request) != 0)
+         return device->lost ? VK_ERROR_DEVICE_LOST : VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      bo.handle = request.handle;
+      bo.size = request.size;
+   }
    VkResult result = wddm_bind_bo(device, &bo, gpu_read_only);
    if (result != VK_SUCCESS) {
       VkResult cleanup = tu_wddm_bo_destroy(device, &bo);
