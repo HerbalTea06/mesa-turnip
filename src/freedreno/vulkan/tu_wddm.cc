@@ -31,6 +31,7 @@ struct tu_wddm_device {
    uint32_t compute_node;
    std::mutex submit_mutex;
    std::mutex residency_mutex;
+   std::mutex va_mutex;
    std::unique_ptr<wddm_submit_storage> storage;
    D3DKMT_HANDLE *cached_allocations = nullptr;
    uint32_t cached_count = 0;
@@ -355,11 +356,13 @@ tu_wddm_bo_destroy(tu_wddm_device *device, tu_wddm_bo *bo)
       }
    }
 
+   std::lock_guard<std::mutex> lock(device->va_mutex);
    if (owned.iova) {
       D3DKMT_FREEGPUVIRTUALADDRESS release = {};
       release.hAdapter = device->adapter;
       release.BaseAddress = owned.iova;
-      release.Size = (uint64_t(owned.size) + 65535) & ~UINT64_C(65535);
+      /* D3DKMTMapGpuVirtualAddress and qcdxkm manage 4 KB GPUVA pages. */
+      release.Size = owned.size;
       if (D3DKMTFreeGpuVirtualAddress(&release) != 0)
          return wddm_lose_device(device);
    }
@@ -423,6 +426,7 @@ wddm_bind_bo(tu_wddm_device *device, tu_wddm_bo *bo, bool gpu_read_only)
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
    bo->allocation = info.hAllocation;
 
+   std::lock_guard<std::mutex> lock(device->va_mutex);
    D3DDDI_MAPGPUVIRTUALADDRESS map = {};
    map.hPagingQueue = device->paging.hPagingQueue;
    map.hAllocation = bo->allocation;
