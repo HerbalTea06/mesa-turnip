@@ -16,6 +16,7 @@ struct tu_wddm_adapter {
    uint32_t compute_node;
    uint32_t max_bos;
    bool cached_bos;
+   bool userptr_bos;
 };
 
 enum { TU_WDDM_MAX_IBS = 512, TU_WDDM_MAX_BO_SIZE = 256 * 1024 * 1024 };
@@ -29,6 +30,7 @@ struct tu_wddm_bo {
    uint32_t size;
    uint64_t iova;
    void *map;
+   bool user_memory;
 };
 
 struct tu_wddm_submit_bo {
