@@ -333,6 +333,7 @@ tu_cs_draw_state(struct tu_cs *sub_cs, struct tu_cs *cs, uint32_t size)
    if (result != VK_SUCCESS) {
       /* Freshly declared, nothing owned yet so safe to zero. */
       memset(cs, 0, sizeof(*cs));
+      cs->device = sub_cs->device;
       tu_cs_fail(cs, result);
       return (struct tu_draw_state) {};
    }
