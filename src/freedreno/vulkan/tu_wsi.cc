@@ -72,6 +72,9 @@ tu_wsi_init(struct tu_physical_device *physical_device)
    physical_device->wsi_device.supports_modifiers = !options.sw_device;
    physical_device->wsi_device.can_present_on_device =
       tu_wsi_can_present_on_device;
+#if defined(VK_USE_PLATFORM_WIN32_KHR) && defined(TU_HAS_WDDM)
+   physical_device->wsi_device.wants_linear = true;
+#endif
 
    physical_device->vk.wsi_device = &physical_device->wsi_device;
 

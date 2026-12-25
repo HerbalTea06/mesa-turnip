@@ -392,6 +392,7 @@ wsi_win32_surface_get_formats2(VkIcdSurfaceBase *icd_surface,
 }
 
 static const VkPresentModeKHR present_modes_gdi[] = {
+   VK_PRESENT_MODE_IMMEDIATE_KHR,
    VK_PRESENT_MODE_FIFO_KHR,
 };
 static const VkPresentModeKHR present_modes_dxgi[] = {
@@ -782,7 +783,8 @@ wsi_win32_queue_present_gdi(struct wsi_win32_swapchain *chain,
    dib.header.biPlanes = 1;
    dib.header.biBitCount = 32;
    dib.header.biCompression = BI_BITFIELDS;
-   bool rgba = chain->base.image_info.create.format == VK_FORMAT_R8G8B8A8_UNORM;
+   bool rgba = chain->base.image_info.create.format == VK_FORMAT_R8G8B8A8_UNORM ||
+               chain->base.image_info.create.format == VK_FORMAT_R8G8B8A8_SRGB;
    dib.masks[0] = rgba ? 0x000000ff : 0x00ff0000;
    dib.masks[1] = 0x0000ff00;
    dib.masks[2] = rgba ? 0x00ff0000 : 0x000000ff;
