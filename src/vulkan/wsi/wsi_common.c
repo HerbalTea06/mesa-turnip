@@ -2886,7 +2886,7 @@ wsi_common_queue_present(const struct wsi_device *wsi,
 #endif
       }
 
-      if (wsi->sw) {
+      if (wsi->sw && !swapchain->async_sw_present) {
          results[i] = wsi->WaitForFences(vk_device_to_handle(dev), 1,
                                          &swapchain->fences[image_index], true, ~0ull);
          if (results[i] != VK_SUCCESS)

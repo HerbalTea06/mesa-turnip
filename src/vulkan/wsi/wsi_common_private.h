@@ -238,6 +238,7 @@ struct wsi_swapchain {
     */
    VkSemaphore present_id_timeline;
    bool present_wait_enabled;
+   bool async_sw_present;
 
    int signal_dma_buf_from_semaphore;
    /**

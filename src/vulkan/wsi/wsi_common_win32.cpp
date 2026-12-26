@@ -97,6 +97,15 @@ struct wsi_win32_swapchain {
    wsi_win32_surface          *surface;
    mtx_t                      acquire_mutex;
    struct u_cnd_monotonic     acquire_cond;
+   HANDLE                     present_thread;
+   bool                       present_stop;
+   struct {
+      uint32_t *items;
+      uint32_t head;
+      uint32_t tail;
+      uint32_t count;
+      uint32_t capacity;
+   } present_queue;
    uint64_t                     flip_sequence;
    VkResult                     status;
    VkExtent2D                 extent;
@@ -557,6 +566,17 @@ wsi_win32_swapchain_destroy(struct wsi_swapchain *drv_chain,
    struct wsi_win32_swapchain *chain =
       (struct wsi_win32_swapchain *) drv_chain;
 
+   if (chain->present_thread) {
+      mtx_lock(&chain->acquire_mutex);
+      chain->present_stop = true;
+      u_cnd_monotonic_broadcast(&chain->acquire_cond);
+      mtx_unlock(&chain->acquire_mutex);
+      WaitForSingleObject(chain->present_thread, INFINITE);
+      CloseHandle(chain->present_thread);
+      chain->present_thread = NULL;
+   }
+   vk_free(allocator, chain->present_queue.items);
+
    for (uint32_t i = 0; i < chain->base.image_count; i++) {
       struct wsi_win32_image *image = &chain->images[i];
       if (image->dxgi.swapchain_res)
@@ -797,6 +817,37 @@ wsi_win32_queue_present_gdi(struct wsi_win32_swapchain *chain,
    return failed ? VK_ERROR_SURFACE_LOST_KHR : VK_SUCCESS;
 }
 
+static DWORD WINAPI
+wsi_win32_present_worker(LPVOID data)
+{
+   struct wsi_win32_swapchain *chain = (struct wsi_win32_swapchain *)data;
+
+   for (;;) {
+      mtx_lock(&chain->acquire_mutex);
+      while (!chain->present_queue.count && !chain->present_stop)
+         u_cnd_monotonic_wait(&chain->acquire_cond, &chain->acquire_mutex);
+      if (!chain->present_queue.count && chain->present_stop) {
+         mtx_unlock(&chain->acquire_mutex);
+         return 0;
+      }
+
+      uint32_t image_index = chain->present_queue.items[chain->present_queue.tail];
+      chain->present_queue.tail =
+         (chain->present_queue.tail + 1) % chain->present_queue.capacity;
+      chain->present_queue.count--;
+      VkFence fence = chain->base.fences[image_index];
+      mtx_unlock(&chain->acquire_mutex);
+
+      VkResult result = VK_SUCCESS;
+      if (fence != VK_NULL_HANDLE)
+         result = chain->wsi->wsi->WaitForFences(chain->base.device, 1,
+                                                 &fence, true, ~0ull);
+      if (result == VK_SUCCESS)
+         result = wsi_win32_queue_present_gdi(chain, &chain->images[image_index].base);
+      wsi_win32_set_image_idle(chain, &chain->images[image_index], result);
+   }
+}
+
 static VkResult
 wsi_win32_queue_present(struct wsi_swapchain *drv_chain,
                         uint32_t image_index,
@@ -811,6 +862,24 @@ wsi_win32_queue_present(struct wsi_swapchain *drv_chain,
 
    if (chain->dxgi)
       return wsi_win32_queue_present_dxgi(chain, image, damage);
+
+   if (chain->present_thread) {
+      mtx_lock(&chain->acquire_mutex);
+      if (chain->status != VK_SUCCESS) {
+         VkResult err = chain->status;
+         mtx_unlock(&chain->acquire_mutex);
+         return err;
+      }
+      assert(chain->present_queue.count < chain->present_queue.capacity);
+      image->state = WSI_IMAGE_QUEUED;
+      chain->present_queue.items[chain->present_queue.head] = image_index;
+      chain->present_queue.head =
+         (chain->present_queue.head + 1) % chain->present_queue.capacity;
+      chain->present_queue.count++;
+      u_cnd_monotonic_broadcast(&chain->acquire_cond);
+      mtx_unlock(&chain->acquire_mutex);
+      return VK_SUCCESS;
+   }
 
    VkResult result = wsi_win32_queue_present_gdi(chain, &image->base);
    return wsi_win32_set_image_idle(chain, image, result);
@@ -981,6 +1050,21 @@ wsi_win32_surface_create_swapchain(
          goto fail;
 
       chain->base.image_count++;
+   }
+
+   if (!chain->dxgi && num_images >= 2) {
+      chain->present_queue.items = (uint32_t *)vk_alloc(
+         allocator, sizeof(uint32_t) * num_images, 8,
+         VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+      if (chain->present_queue.items) {
+         chain->present_queue.capacity = num_images;
+         chain->present_thread = CreateThread(NULL, 0, wsi_win32_present_worker,
+                                              chain, 0, NULL);
+         if (chain->present_thread)
+            chain->base.async_sw_present = true;
+         else
+            chain->present_queue.capacity = 0;
+      }
    }
 
    *swapchain_out = &chain->base;
