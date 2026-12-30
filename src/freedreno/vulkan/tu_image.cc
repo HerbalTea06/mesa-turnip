@@ -202,13 +202,11 @@ tu_image_view_init(struct tu_device *device,
 
    if (image->vk.format == VK_FORMAT_G8_B8R8_2PLANE_420_UNORM &&
        aspect_mask == VK_IMAGE_ASPECT_PLANE_0_BIT) {
-      if (iview->vk.format == VK_FORMAT_R8_UNORM) {
+      if (iview->vk.format == VK_FORMAT_R8_UNORM && layouts[0]->ubwc) {
          /* The 0'th plane of this format has a different UBWC compression. */
          format = PIPE_FORMAT_Y8_UNORM;
       } else {
-         /* If the user wants to reinterpret this plane, then they should've
-          * set MUTABLE_FORMAT_BIT which should disable UBWC and tiling.
-          */
+         /* Without UBWC, Plane 0 uses standard R8_* tiled/linear layout. */
          assert(!layouts[0]->ubwc);
       }
    }
@@ -620,14 +618,23 @@ tu_image_init(struct tu_device *device, struct tu_image *image,
             if (ubwc_enabled) {
                perf_debug(
                   device,
-                  "Disabling UBWC and tiling on %dx%d %s resource due to mutable formats "
+                  "Disabling UBWC on %dx%d %s resource due to mutable formats "
                   "(fmt list %s)",
                   image->vk.extent.width, image->vk.extent.height,
                   util_format_name(vk_format_to_pipe_format(image->vk.format)),
                   fmt_list ? "present" : "missing");
             }
             ubwc_enabled = false;
-            force_linear_tile = true;
+            bool nv12_tile_safe = fmt_list && fmt_list->viewFormatCount > 0 &&
+                                  !format_list_has_swaps(fmt_list);
+            for (uint32_t i = 0; nv12_tile_safe && i < fmt_list->viewFormatCount; i++) {
+               enum pipe_format f = vk_format_to_pipe_format(fmt_list->pViewFormats[i]);
+               unsigned bpp = util_format_get_blocksize(f);
+               if ((bpp == 2 && !tu_is_r8g8(f)) || bpp > 2)
+                  nv12_tile_safe = false;
+            }
+            if (!nv12_tile_safe)
+               force_linear_tile = true;
          } else if (!mutable_ubwc_fc) {
             if (ubwc_enabled) {
                if (fmt_list && fmt_list->viewFormatCount == 2) {
