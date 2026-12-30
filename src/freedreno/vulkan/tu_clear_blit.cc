@@ -2925,13 +2925,17 @@ tu_copy_buffer_to_image(struct tu_cmd_buffer *cmd,
       src_format = PIPE_FORMAT_S8_UINT;
    }
 
-   /* note: could use "R8_UNORM" when no UBWC */
    bool has_unaligned = CHIP >= A7XX; /* If unaligned buffer copies are supported. */
    unsigned blit_param = 0;
    if (src_format == PIPE_FORMAT_Y8_UNORM) {
-      ops = &r3d_ops<CHIP>;
-      blit_param = R3D_COPY;
-      has_unaligned = false;
+      if (!dst_image->layout[0].ubwc) {
+         src_format = PIPE_FORMAT_R8_UNORM;
+         dst_format = PIPE_FORMAT_R8_UNORM;
+      } else {
+         ops = &r3d_ops<CHIP>;
+         blit_param = R3D_COPY;
+         has_unaligned = false;
+      }
    }
 
    VkOffset3D offset = info->imageOffset;
@@ -3162,11 +3166,15 @@ tu_copy_image_to_buffer(struct tu_cmd_buffer *cmd,
       dst_format = PIPE_FORMAT_S8_UINT;
    }
 
-   /* note: could use "R8_UNORM" when no UBWC */
    unsigned blit_param = 0;
    if (dst_format == PIPE_FORMAT_Y8_UNORM) {
-      ops = &r3d_ops<CHIP>;
-      blit_param = R3D_COPY;
+      if (!src_image->layout[0].ubwc) {
+         src_format = PIPE_FORMAT_R8_UNORM;
+         dst_format = PIPE_FORMAT_R8_UNORM;
+      } else {
+         ops = &r3d_ops<CHIP>;
+         blit_param = R3D_COPY;
+      }
    }
 
    VkOffset3D offset = info->imageOffset;
@@ -3430,8 +3438,11 @@ tu_copy_image_to_image(struct tu_cmd_buffer *cmd,
    enum pipe_format dst_format = copy_format(dst_image->vk.format, info->dstSubresource.aspectMask);
    enum pipe_format src_format = copy_format(src_image->vk.format, info->srcSubresource.aspectMask);
 
-   /* note: could use "R8_UNORM" when no UBWC */
    unsigned blit_param = 0;
+   if (dst_format == PIPE_FORMAT_Y8_UNORM && !dst_image->layout[0].ubwc)
+      dst_format = PIPE_FORMAT_R8_UNORM;
+   if (src_format == PIPE_FORMAT_Y8_UNORM && !src_image->layout[0].ubwc)
+      src_format = PIPE_FORMAT_R8_UNORM;
    if (dst_format == PIPE_FORMAT_Y8_UNORM ||
        src_format == PIPE_FORMAT_Y8_UNORM) {
       ops = &r3d_ops<CHIP>;
