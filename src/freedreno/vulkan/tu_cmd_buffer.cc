@@ -2746,7 +2746,10 @@ tu6_emit_binning_pass(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
    uint32_t width = fb->width + (fdm_offsets ? tiling->tile0.width : 0);
    uint32_t height = fb->height + (fdm_offsets ? tiling->tile0.height : 0);
 
-   tu6_emit_window_scissor<CHIP>(cs, 0, 0, width - 1, height - 1);
+   if (width == 0 || height == 0)
+      tu6_emit_window_scissor<CHIP>(cs, 1, 1, 0, 0);
+   else
+      tu6_emit_window_scissor<CHIP>(cs, 0, 0, width - 1, height - 1);
 
    tu_set_render_mode<CHIP>(cs, {RM6_BIN_VISIBILITY});
 
@@ -3354,8 +3357,10 @@ tu6_sysmem_render_begin(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
       }
    }
 
-   assert(fb->width > 0 && fb->height > 0);
-   tu6_emit_window_scissor<CHIP>(cs, 0, 0, fb->width - 1, fb->height - 1);
+   if (fb->width == 0 || fb->height == 0)
+      tu6_emit_window_scissor<CHIP>(cs, 1, 1, 0, 0);
+   else
+      tu6_emit_window_scissor<CHIP>(cs, 0, 0, fb->width - 1, fb->height - 1);
    tu6_emit_window_offset<CHIP>(cs, 0, 0);
 
    tu6_emit_bin_size<CHIP>(cs, 0, 0, {

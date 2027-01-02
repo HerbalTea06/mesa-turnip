@@ -290,6 +290,22 @@ r2d_coords(struct tu_cmd_buffer *cmd,
            const VkOffset2D src,
            const VkExtent2D extent)
 {
+   if (extent.width == 0 || extent.height == 0) {
+      tu_cs_emit_regs(cs,
+         GRAS_A2D_DEST_TL(CHIP, .x = 1, .y = 1),
+         GRAS_A2D_DEST_BR(CHIP, .x = 0, .y = 0));
+
+      if (src.x == blt_no_coord.x)
+         return;
+
+      tu_cs_emit_regs(cs,
+                      GRAS_A2D_SRC_XMIN(CHIP, 1),
+                      GRAS_A2D_SRC_XMAX(CHIP, 0),
+                      GRAS_A2D_SRC_YMIN(CHIP, 1),
+                      GRAS_A2D_SRC_YMAX(CHIP, 0));
+      return;
+   }
+
    tu_cs_emit_regs(cs,
       GRAS_A2D_DEST_TL(CHIP, .x = dst.x,                    .y = dst.y),
       GRAS_A2D_DEST_BR(CHIP, .x = dst.x + extent.width - 1, .y = dst.y + extent.height - 1));
@@ -5333,6 +5349,12 @@ clear_sysmem_attachment(struct tu_cmd_buffer *cmd,
    bool e5b9g9r9_as_u32 =
       vk_format == VK_FORMAT_E5B9G9R9_UFLOAT_PACK32 && ops == &r2d_ops<CHIP>;
 
+   if (!cmd->state.per_layer_render_area &&
+       (cmd->state.render_areas[0].extent.width == 0 ||
+        cmd->state.render_areas[0].extent.height == 0)) {
+      return;
+   }
+
    trace_start_sysmem_clear(&cmd->rp_trace, cs, cmd, vk_format, ops == &r3d_ops<CHIP>,
                             cmd->state.pass->attachments[a].samples);
 
@@ -5359,6 +5381,9 @@ clear_sysmem_attachment(struct tu_cmd_buffer *cmd,
 
    for_each_layer(i, clear_views, fb->layers) {
       if (cmd->state.per_layer_render_area) {
+         if (cmd->state.render_areas[i].extent.width == 0 ||
+             cmd->state.render_areas[i].extent.height == 0)
+            continue;
          ops->coords(cmd, cs, cmd->state.render_areas[i].offset, (VkOffset2D) {},
                      cmd->state.render_areas[i].extent);
       }
@@ -6485,11 +6510,17 @@ tu_store_gmem_attachment(struct tu_cmd_buffer *cmd,
              * coordinates and using GRAS_2D_RESOLVE_CNTL_* to clip to the render
              * area.
              */
-            tu_cs_emit_regs(cs,
-                            GRAS_A2D_SCISSOR_TL(CHIP, .x = render_area->offset.x,
-                                                      .y = render_area->offset.y,),
-                            GRAS_A2D_SCISSOR_BR(CHIP, .x = render_area->offset.x + render_area->extent.width - 1,
-                                                      .y = render_area->offset.y + render_area->extent.height - 1,));
+            if (render_area->extent.width == 0 || render_area->extent.height == 0) {
+               tu_cs_emit_regs(cs,
+                               GRAS_A2D_SCISSOR_TL(CHIP, .x = 1, .y = 1),
+                               GRAS_A2D_SCISSOR_BR(CHIP, .x = 0, .y = 0));
+            } else {
+               tu_cs_emit_regs(cs,
+                               GRAS_A2D_SCISSOR_TL(CHIP, .x = render_area->offset.x,
+                                                         .y = render_area->offset.y,),
+                               GRAS_A2D_SCISSOR_BR(CHIP, .x = render_area->offset.x + render_area->extent.width - 1,
+                                                         .y = render_area->offset.y + render_area->extent.height - 1,));
+            }
          }
       }
 
@@ -6500,11 +6531,17 @@ tu_store_gmem_attachment(struct tu_cmd_buffer *cmd,
                r2d_coords<CHIP>(cmd, cs, render_area->offset, render_area->offset,
                                 render_area->extent);
             } else if (!fdm_subsampled) {
-               tu_cs_emit_regs(cs,
-                               GRAS_A2D_SCISSOR_TL(CHIP, .x = render_area->offset.x,
-                                                         .y = render_area->offset.y,),
-                               GRAS_A2D_SCISSOR_BR(CHIP, .x = render_area->offset.x + render_area->extent.width - 1,
-                                                         .y = render_area->offset.y + render_area->extent.height - 1,));
+               if (render_area->extent.width == 0 || render_area->extent.height == 0) {
+                  tu_cs_emit_regs(cs,
+                                  GRAS_A2D_SCISSOR_TL(CHIP, .x = 1, .y = 1),
+                                  GRAS_A2D_SCISSOR_BR(CHIP, .x = 0, .y = 0));
+               } else {
+                  tu_cs_emit_regs(cs,
+                                  GRAS_A2D_SCISSOR_TL(CHIP, .x = render_area->offset.x,
+                                                            .y = render_area->offset.y,),
+                                  GRAS_A2D_SCISSOR_BR(CHIP, .x = render_area->offset.x + render_area->extent.width - 1,
+                                                            .y = render_area->offset.y + render_area->extent.height - 1,));
+               }
             }
          }
 
